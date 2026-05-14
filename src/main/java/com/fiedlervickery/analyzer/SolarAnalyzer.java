@@ -6,298 +6,351 @@ import com.fiedlervickery.mqtt.MqttDataProvider;
 import com.fiedlervickery.mqtt.MqttField;
 import com.fiedlervickery.mqtt.MqttPayload;
 
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.TimerTask;
 import java.util.logging.Logger;
 
-import static java.lang.Math.abs;
-import static java.lang.Math.min;
-
 public class SolarAnalyzer implements MqttDataProvider {
-	// Charger Status
-	private static final int CHARGER_NOT_CHARGING = 768;
-	private static final int CHARGER_BULK = 769;
-	private static final int CHARGER_ABSORB = 770;
-	private static final int CHARGER_OVERCHARGE = 771;
-	private static final int CHARGER_EQUALIZE = 772;
-	private static final int CHARGER_FLOAT = 773;
-	private static final int CHARGER_NO_FLOAT = 774;
 
-	private static final double MAX_SOLAR_POWER_AVAILABLE = 9400.0f;
-	private static final double MAX_POWER_AVAILABLE_TO_EV_CHARGER = 7200.0f;
-	private static final double STATE_OF_CHARGE_THRESHOLD = 90.0f;
-	private static final double BATTERY_VOLTAGE_HIGHER_THRESHOLD = 57.2f;
-	private static final double BATTERY_VOLTAGE_LOWER_THRESHOLD = 52.0f;
-	private static final double BATTERY_DISCHARGE_LIMIT = -175.0f;
-	private static final double DISCHARGE_DELAY_INTERVAL_SECONDS = 5 * 60.0;
-	private static final double DISCHARGE_BACKOFF_INTERVAL_SECONDS = 15 * 60.0;
-	private static final int MAX_NUM_BACKOFFS = 3;
-	private static final float MIN_HOUSE_BATTERY_STATE_OF_CHARGE_FOR_EV_CHARGING = 97.5f;
+    // Charger status codes from Schneider Combox
+    private static final int CHARGER_NOT_CHARGING = 768;
+    private static final int CHARGER_BULK         = 769;
+    private static final int CHARGER_ABSORB       = 770;
+    private static final int CHARGER_EQUALIZE     = 772;
+    private static final int CHARGER_FLOAT        = 773;
 
+    private static final double MAX_SOLAR_WATTS             = 9200.0;
+    private static final double MAX_EV_CHARGER_WATTS        = 7200.0;
+    private static final double BATTERY_VOLTAGE_HIGH        = 57.2;
+    private static final double BATTERY_VOLTAGE_LOW         = 52.0;
+    // Watts; a small negative value is tolerated before we treat this as a real discharge
+    private static final double BATTERY_DISCHARGE_LIMIT     = -175.0;
+    private static final double MIN_SOC_FOR_EV_CHARGING     = 97.8;
 
-	private final Logger logger = Logger.getLogger("com.fiedlervickery.SolarServer.analyzer");
+    // How long to wait after first seeing negative amps before reacting (transient guard)
+    private static final double DISCHARGE_DELAY_SECONDS     = 5 * 60.0;
+    // How long to hold at 0 W after each ramp-to-zero event
+    private static final double DISCHARGE_BACKOFF_SECONDS   = 15 * 60.0;
+    // After this many backoffs, give up for the rest of the day
+    private static final int    MAX_NUM_BACKOFFS             = 3;
 
-	private boolean inDischargeBackoff = false;
-	private boolean houseBatteryHitFullCharge = false;
-	private boolean inHouseBatteryDischargingDelay = false;
+    private static final double RAMP_STEP_WATTS             = 500.0;
+    private static final double RAMP_STEP_INTERVAL_SECONDS  = 10.0;
 
-	private Map<String, MqttField> fields;
-	private Map<String, MqttPayload> comboxFields;
-	private Map<String, MqttPayload> dashboxFields;
+    private final Logger logger = Logger.getLogger("com.fiedlervickery.SolarServer.analyzer");
 
-	public SolarAnalyzer() {
-		populateFields();
-	}
+    // Published output
+    private double currentAvailableSolar = 0.0;
 
-	public TimerTask getPollingTask(MqttDataProvider[] dataProviders) {
-		return new TimerTask() {
-			public void run() {
-				for (MqttDataProvider dataProvider : dataProviders) {
-					pullPayloadsFromProvider(dataProvider);
-				}
-				// Calculate the data here
-				// Base available solar on
-				//	time of day
-				//	state of the house charger
-				//	voltage of the house battery
-				//	load on the system (minus the EV charge) Probably some sort of moving average
-				// Determine if we think it may be cloudy
-				//	Based on the time of day
-				//	state of the house charger
-				//	if the incoming solar power is low for the above conditions
+    // State machine flags
+    private boolean inDischargeDelay    = false;
+    private boolean inDischargeBackoff  = false;
+    private boolean givenUpForDay       = false;
+    private boolean houseBatteryHitFullCharge = false;
+    private int     numBackoffs         = 0;
 
-				// When calculating the available solar ramp it up slowly so that the solar system can hopefully keep up
-				// If the battery current goes negative then stop ramping but do instantly go down
-			}
-		};
-	}
+    // Timing
+    private Instant   dischargeDelayStart = Instant.MIN;
+    private Instant   backoffStart        = Instant.MIN;
+    private Instant   lastRampStep        = Instant.MIN;
+    private LocalDate lastResetDate       = LocalDate.now();
 
-	private void getAvailableSolarPower() {
-		double houseBatteryDischargeAmount = 0.0f;
+    private Map<String, MqttField>   fields;
+    private Map<String, MqttPayload> comboxFields  = new HashMap<>();
+    private Map<String, MqttPayload> dashboxFields = new HashMap<>();
 
-		checkHouseBatteryStateOfCharge();
+    public SolarAnalyzer() {
+        populateFields();
+    }
 
-		// During a discharge backoff return that we have no solar power
-		if (inDischargeBackoff)
-		{
-			setField("availableSolarPower", 0.0f);
-			return;
-		}
+    public TimerTask getPollingTask(MqttDataProvider[] dataProviders) {
+        return new TimerTask() {
+            public void run() {
+                for (MqttDataProvider provider : dataProviders) {
+                    pullPayloadsFromProvider(provider);
+                }
+                checkMidnightReset();
+                trackFullCharge();
+                calculateAvailableSolarPower();
+                publishState();
+            }
+        };
+    }
 
-		if (!houseChargerInStateForEVCharging() || !(getCurrentBatteryVoltage() >= getBatteryVoltageThresholdForEVCharging()))
-		{
-			setField("availableSolarPower", 0.0f);
-			return;
-		}
+    // -------------------------------------------------------------------------
+    // Core logic
+    // -------------------------------------------------------------------------
 
-		// We are in a charging state and have a high enough voltage
-		// Allow a slight discharge
-		double currentBatteryPower = getCurrentBatteryPower();
-		if (currentBatteryPower < BATTERY_DISCHARGE_LIMIT)
-		{
-			// Figure out something different
-			// We need to start a timer to check if we are still negative at some future time (basically like we are doing now)
-			// But instead of just ignoring the discharge we need to remove the amount we are discharging the batteries from the total available
-			houseBatteryDischargeAmount = abs(currentBatteryPower);
+    private void calculateAvailableSolarPower() {
+        if (givenUpForDay) {
+            currentAvailableSolar = 0.0;
+            return;
+        }
 
+        // Gate: charger must be in an active charging state and battery voltage sufficient
+        if (!chargerAllowsEVCharging() || getCurrentBatteryVoltage() < voltageThreshold()) {
+            currentAvailableSolar = 0.0;
+            inDischargeDelay = false;
+            return;
+        }
 
-			// Start a timer and if we are still in discharge more after the timer then return no solar available
-			if (!inHouseBatteryDischargingDelay)
-			{
-				setHouseBatteryDischargeDelay();
-			}
-		}
+        // Once the battery has been fully charged and then dropped back below the minimum
+        // SOC, stop EV charging for the rest of the day (end-of-day / heavy cloud condition).
+        if (houseBatteryHitFullCharge && getCurrentBatteryStateOfCharge() < MIN_SOC_FOR_EV_CHARGING) {
+            logger.info("Battery SOC dropped below minimum after reaching full charge - giving up for the day");
+            givenUpForDay = true;
+            currentAvailableSolar = 0.0;
+            return;
+        }
 
-		double amountUsedMinusEVCharger = (getCurrentTotalPowerFromSolar() - getEVChargerPower() - houseBatteryDischargeAmount);
-		setField("availableSolarPower", min(MAX_SOLAR_POWER_AVAILABLE - amountUsedMinusEVCharger, MAX_POWER_AVAILABLE_TO_EV_CHARGER);
-	}
+        // Check whether a previous backoff period has expired before evaluating amp state
+        if (inDischargeBackoff) {
+            if (secondsSince(backoffStart) >= DISCHARGE_BACKOFF_SECONDS) {
+                logger.info("Discharge backoff period elapsed - resuming");
+                inDischargeBackoff = false;
+            } else {
+                currentAvailableSolar = 0.0;
+                return;
+            }
+        }
 
-	private void checkHouseBatteryStateOfCharge() {
-		// So if we got fully charged and then started down then turn off EV charging. This usually happens at the end of the day or if it is very cloudy
-		if (houseBatteryHitFullCharge)
-		{
-			double stateOfCharge = getCurrentBatteryStateOfCharge();
-			{
-				if (stateOfCharge < MIN_HOUSE_BATTERY_STATE_OF_CHARGE_FOR_EV_CHARGING)
-				{
-					if (!inDischargeBackoff)
-					{
-						logger.info("In permanent discharge backoff due to pulling the battery down");
-					}
-					inDischargeBackoff = true;
-				}
-			}
-		}
-	}
+        if (getCurrentBatteryPower() < BATTERY_DISCHARGE_LIMIT) {
+            handleDischarging();
+        } else {
+            handleCharging();
+        }
+    }
 
-//	func setHouseBatteryDischargeDelay() -> Void
-//	{
-//		self.reasonForLowOrNoSolarAvailable = "House battery is discharging"
-//		self.logger.log("In discharge delay")
-//		self.inHouseBatteryDischargingDelay = true
-//		let _ = Timer.scheduledTimer(withTimeInterval: BaseDevice.dischargeDelayIntervalSeconds, repeats: true) { timer in
-//		// If we are still negative then go into backoff
-//		if ((self.getCurrentBatteryPower() ?? 0.0) < BaseDevice.batteryDischargeLimit)
-//		{
-//			self.setDischargeBackoff()
-//			self.inDischargeBackoff = true
-//		}
-//		self.inHouseBatteryDischargingDelay = false
-//		self.reasonForLowOrNoSolarAvailable = ""
-//	}
-//	}
-//
-//	// This function is used to set a backoff timer and possibly stay in backoff if the number of times in backoff has been exceeded or the battery is still discharging
-//	func setDischargeBackoff() -> Void
-//	{
-//		self.reasonForLowOrNoSolarAvailable = "House battery is still discharging"
-//		self.logger.log("In discharge backoff")
-//		self.inDischargeBackoff = true
-//		if self.numBackoffs < BaseDevice.maxNumBackoffs
-//		{
-//			let _ = Timer.scheduledTimer(withTimeInterval: BaseDevice.dischargeBackoffIntervalSeconds, repeats: true) { timer in
-//			self.numBackoffs += 1
-//			if self.numBackoffs >= BaseDevice.maxNumBackoffs
-//			{
-//				return
-//			}
-//			// If we are still negative then stay in backoff for another timer interval or stay in backoff if we have exceeded the number of backoffs
-//			if ((self.getCurrentBatteryPower() ?? 0.0) < BaseDevice.batteryDischargeLimit)
-//			{
-//				self.setDischargeBackoff()
-//			}
-//			self.inDischargeBackoff = false
-//			self.reasonForLowOrNoSolarAvailable = ""
-//		}
-//		}
-//	}
+    private void handleDischarging() {
+        if (!inDischargeDelay) {
+            // First time we've seen negative amps — start the transient guard timer
+            logger.info("Battery discharging - starting discharge delay");
+            inDischargeDelay = true;
+            dischargeDelayStart = Instant.now();
+            return;
+        }
 
-	private boolean houseChargerInStateForEVCharging() {
-		int chargerStatus = getChargerStatus();
+        if (secondsSince(dischargeDelayStart) < DISCHARGE_DELAY_SECONDS) {
+            // Still within the guard window; hold current output and wait
+            return;
+        }
 
-		return (chargerStatus == CHARGER_BULK ||
-				chargerStatus == CHARGER_ABSORB ||
-				chargerStatus == CHARGER_FLOAT ||
-				chargerStatus == CHARGER_EQUALIZE);
-	}
+        // Guard window elapsed and battery is still discharging — ramp down
+        inDischargeDelay = false;
+        if (rampStep(-RAMP_STEP_WATTS)) {
+            logger.info(String.format("Battery still discharging - ramping down to %.0f W", currentAvailableSolar));
+        }
 
-	private double getBatteryVoltageThresholdForEVCharging() {
-		int chargerStatus = getChargerStatus();
+        if (currentAvailableSolar <= 0.0) {
+            currentAvailableSolar = 0.0;
+            enterBackoff();
+        }
+    }
 
-		// If the EV charger is not on and we are not in float mode or not charging mode
-		if (getEVChargerPower() < 500.0f)
-		{
-			if (chargerStatus == CHARGER_FLOAT || chargerStatus == CHARGER_NOT_CHARGING)
-			{
-				return BATTERY_VOLTAGE_LOWER_THRESHOLD;
-			}
-            else
-			{
-				return BATTERY_VOLTAGE_HIGHER_THRESHOLD;
-			}
-		}
-        else
-		{
-			return BATTERY_VOLTAGE_LOWER_THRESHOLD;
-		}
-	}
+    private void handleCharging() {
+        // Amps are positive — if we were in a transient discharge event, cancel the delay
+        if (inDischargeDelay) {
+            logger.info("Battery amps recovered during discharge delay - cancelling delay");
+            inDischargeDelay = false;
+        }
 
-	private int getChargerStatus() {
-		MqttPayload field = comboxFields.get("Charger Status");
-		if (field == null) {
-			return 0;
-		}
-		return field.getRawMessageAsInt();
-	}
+        // Ramp current output toward the computed target
+        double target = computeTargetSolar();
+        if (currentAvailableSolar < target) {
+            rampStep(RAMP_STEP_WATTS);
+        } else if (currentAvailableSolar > target) {
+            rampStep(-RAMP_STEP_WATTS);
+        }
+        currentAvailableSolar = Math.max(0.0, Math.min(MAX_EV_CHARGER_WATTS, currentAvailableSolar));
+    }
 
-	private double getCurrentBatteryVoltage() {
-		MqttPayload field = comboxFields.get("Battery Bank 1 Voltage");
-		if (field == null) {
-			return 0.0f;
-		}
-		return field.getRawMessageAsDouble();
-	}
+    /**
+     * Target available solar = MAX_SOLAR − houseLoad (excluding EV charger).
+     *
+     * Energy balance: pvPower = houseLoad(excl EV) + evPower + batteryPower
+     *   => houseLoad(excl EV) = pvPower − evPower − batteryPower
+     *   => target = MAX_SOLAR − (pvPower − evPower − batteryPower)
+     *
+     * If the result is more than the system can actually produce, the feedback
+     * loop (negative battery amps → ramp down) corrects it automatically.
+     */
+    private double computeTargetSolar() {
+        double houseLoad = getCurrentTotalPowerFromSolar()
+                - getEVChargerPower()
+                - getCurrentBatteryPower();
+        double target = MAX_SOLAR_WATTS - houseLoad;
+        return Math.max(0.0, Math.min(MAX_EV_CHARGER_WATTS, target));
+    }
 
-	private double getCurrentBatteryCurrent() {
-		MqttPayload field = comboxFields.get("Battery Bank 1 Current");
-		if (field == null) {
-			return 0.0f;
-		}
-		return field.getRawMessageAsDouble();
-	}
+    /**
+     * Takes one ramp step of {@code delta} watts, but only if at least
+     * RAMP_STEP_INTERVAL_SECONDS have elapsed since the last step.
+     * Returns true if a step was taken.
+     */
+    private boolean rampStep(double delta) {
+        if (secondsSince(lastRampStep) < RAMP_STEP_INTERVAL_SECONDS) {
+            return false;
+        }
+        currentAvailableSolar += delta;
+        currentAvailableSolar = Math.max(0.0, currentAvailableSolar);
+        lastRampStep = Instant.now();
+        return true;
+    }
 
-	private double getCurrentBatteryPower() {
-		return getCurrentBatteryCurrent() * getCurrentBatteryVoltage();
-	}
+    private void enterBackoff() {
+        numBackoffs++;
+        if (numBackoffs >= MAX_NUM_BACKOFFS) {
+            logger.info(String.format("Max backoffs (%d) reached - giving up for the day", MAX_NUM_BACKOFFS));
+            givenUpForDay = true;
+        } else {
+            logger.info(String.format("Entering discharge backoff #%d of %d", numBackoffs, MAX_NUM_BACKOFFS));
+            inDischargeBackoff = true;
+            backoffStart = Instant.now();
+        }
+    }
 
-	private double getCurrentBatteryStateOfCharge() {
-		MqttPayload field = comboxFields.get("Battery Bank 1 SOC");
-		if (field == null) {
-			return 0.0f;
-		}
-		return field.getRawMessageAsDouble();
-	}
+    // -------------------------------------------------------------------------
+    // Daily reset
+    // -------------------------------------------------------------------------
 
-	private double getCurrentTotalPowerFromSolar() {
-		MqttPayload field = comboxFields.get("PV Total Power");
-		if (field == null) {
-			return 0.0f;
-		}
-		return field.getRawMessageAsDouble();
-	}
+    private void checkMidnightReset() {
+        LocalDate today = LocalDate.now();
+        if (today.equals(lastResetDate)) return;
 
-	private double getEVChargerPower() {
-		MqttPayload field = dashboxFields.get("evCharger");
-		if (field == null) {
-			return 0.0f;
-		}
-		return field.getRawMessageAsDouble();
-	}
+        logger.info("Midnight - resetting all solar analyzer state");
+        currentAvailableSolar     = 0.0;
+        inDischargeDelay          = false;
+        inDischargeBackoff        = false;
+        givenUpForDay             = false;
+        houseBatteryHitFullCharge = false;
+        numBackoffs               = 0;
+        dischargeDelayStart       = Instant.MIN;
+        backoffStart              = Instant.MIN;
+        lastRampStep              = Instant.MIN;
+        lastResetDate             = today;
+    }
 
-	private void pullPayloadsFromProvider(MqttDataProvider dataProvider) {
-		if (dataProvider instanceof ComboxDevice) {
-			comboxFields = parsePayloads(dataProvider.getPayloads());
-		}
-		if (dataProvider instanceof BrultechDevice) {
-			dashboxFields = parsePayloads(dataProvider.getPayloads());
-		}
-	}
+    private void trackFullCharge() {
+        if (!houseBatteryHitFullCharge && getCurrentBatteryStateOfCharge() >= MIN_SOC_FOR_EV_CHARGING) {
+            logger.info("Battery reached full charge");
+            houseBatteryHitFullCharge = true;
+        }
+    }
 
-	private Map<String, MqttPayload> parsePayloads(MqttPayload[] payloads) {
-		Map<String, MqttPayload> payloadsMap = new HashMap<String, MqttPayload>();
-		for (MqttPayload payload : payloads) {
-			payloadsMap.put(payload.getName(), payload);
-		}
-		return payloadsMap;
-	}
+    // -------------------------------------------------------------------------
+    // Gate conditions
+    // -------------------------------------------------------------------------
 
-	private void setField(String fieldName, double value) {
-		MqttField field = fields.get(fieldName);
-		if (field != null) {
-			field.setData(value);
-		}
-	}
+    private boolean chargerAllowsEVCharging() {
+        int status = getChargerStatus();
+        return status == CHARGER_BULK
+            || status == CHARGER_ABSORB
+            || status == CHARGER_FLOAT
+            || status == CHARGER_EQUALIZE;
+    }
 
-	private void populateFields() {
-		fields = new HashMap<String, MqttField>();
+    private double voltageThreshold() {
+        int status = getChargerStatus();
+        // While the EV charger is already drawing power, accept a lower voltage
+        // threshold so we don't cut it off unnecessarily.
+        if (getEVChargerPower() >= 500.0) {
+            return BATTERY_VOLTAGE_LOW;
+        }
+        if (status == CHARGER_FLOAT || status == CHARGER_NOT_CHARGING) {
+            return BATTERY_VOLTAGE_LOW;
+        }
+        return BATTERY_VOLTAGE_HIGH;
+    }
 
-		MqttField field = new MqttField("availableSolarPower", "solarAnalyzer/availableSolarPower", true);
-		fields.put("availableSolarPower", field);
-		field = new MqttField("inHouseBatteryDischargingDelay", "solarAnalyzer/inHouseBatteryDischargingDelay", true);
-		fields.put("inHouseBatteryDischargingDelay", field);
-		field = new MqttField("inDischargeBackoff", "solarAnalyzer/inDischargeBackoff", true);
-		fields.put("inDischargeBackoff", field);
-		field = new MqttField("numberOfBackoffs", "solarAnalyzer/numberOfBackoffs", true);
-		fields.put("numberOfBackoffs", field);
-		field = new MqttField("houseBatteryHitFullCharge", "solarAnalyzer/houseBatteryHitFullCharge", true);
-		fields.put("houseBatteryHitFullCharge", field);
-		field = new MqttField("reasonForLowOrNoSolarAvailable", "solarAnalyzer/reasonForLowOrNoSolarAvailable", true);
-		fields.put("reasonForLowOrNoSolarAvailable", field);
-	}
+    // -------------------------------------------------------------------------
+    // Device data accessors
+    // -------------------------------------------------------------------------
 
-	@Override
-	public MqttPayload[] getPayloads() {
-		return fields.values().toArray(new MqttField[0]);
-	}
+    private int getChargerStatus() {
+        MqttPayload f = comboxFields.get("Charger Status");
+        return f != null ? f.getRawMessageAsInt() : 0;
+    }
+
+    private double getCurrentBatteryVoltage() {
+        MqttPayload f = comboxFields.get("Battery Bank 1 Voltage");
+        return f != null ? f.getRawMessageAsDouble() : 0.0;
+    }
+
+    private double getCurrentBatteryCurrent() {
+        MqttPayload f = comboxFields.get("Battery Bank 1 Current");
+        return f != null ? f.getRawMessageAsDouble() : 0.0;
+    }
+
+    private double getCurrentBatteryPower() {
+        return getCurrentBatteryCurrent() * getCurrentBatteryVoltage();
+    }
+
+    private double getCurrentBatteryStateOfCharge() {
+        MqttPayload f = comboxFields.get("Battery Bank 1 SOC");
+        return f != null ? f.getRawMessageAsDouble() : 0.0;
+    }
+
+    private double getCurrentTotalPowerFromSolar() {
+        MqttPayload f = comboxFields.get("PV Total Power");
+        return f != null ? f.getRawMessageAsDouble() : 0.0;
+    }
+
+    private double getEVChargerPower() {
+        MqttPayload f = dashboxFields.get("evCharger");
+        return f != null ? f.getRawMessageAsDouble() : 0.0;
+    }
+
+    // -------------------------------------------------------------------------
+    // Infrastructure
+    // -------------------------------------------------------------------------
+
+    private void publishState() {
+        setField("availableSolarPower",          currentAvailableSolar);
+        setField("inDischargeDelay",             inDischargeDelay          ? 1.0 : 0.0);
+        setField("inDischargeBackoff",           inDischargeBackoff         ? 1.0 : 0.0);
+        setField("numberOfBackoffs",             numBackoffs);
+        setField("houseBatteryHitFullCharge",    houseBatteryHitFullCharge  ? 1.0 : 0.0);
+        setField("givenUpForDay",                givenUpForDay              ? 1.0 : 0.0);
+    }
+
+    private void setField(String name, double value) {
+        MqttField f = fields.get(name);
+        if (f != null) f.setData(value);
+    }
+
+    private void populateFields() {
+        fields = new HashMap<>();
+        addField("availableSolarPower",       "solarAnalyzer/availableSolarPower");
+        addField("inDischargeDelay",          "solarAnalyzer/inDischargeDelay");
+        addField("inDischargeBackoff",        "solarAnalyzer/inDischargeBackoff");
+        addField("numberOfBackoffs",          "solarAnalyzer/numberOfBackoffs");
+        addField("houseBatteryHitFullCharge", "solarAnalyzer/houseBatteryHitFullCharge");
+        addField("givenUpForDay",             "solarAnalyzer/givenUpForDay");
+    }
+
+    private void addField(String name, String topic) {
+        fields.put(name, new MqttField(name, topic, true));
+    }
+
+    private void pullPayloadsFromProvider(MqttDataProvider provider) {
+        Map<String, MqttPayload> map = new HashMap<>();
+        for (MqttPayload p : provider.getPayloads()) {
+            map.put(p.getName(), p);
+        }
+        if (provider instanceof ComboxDevice)  comboxFields  = map;
+        if (provider instanceof BrultechDevice) dashboxFields = map;
+    }
+
+    private static double secondsSince(Instant t) {
+        return Duration.between(t, Instant.now()).toMillis() / 1000.0;
+    }
+
+    @Override
+    public MqttPayload[] getPayloads() {
+        return fields.values().toArray(new MqttField[0]);
+    }
 }
