@@ -3,6 +3,7 @@ package com.fiedlervickery.mqtt;
 import org.eclipse.paho.client.mqttv3.*;
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence;
 
+import java.util.List;
 import java.util.Map;
 import java.util.TimerTask;
 import java.util.logging.Level;
@@ -19,7 +20,7 @@ public class MqttHandler {
 
 
     public MqttHandler() {
-        java.util.Map<String, String> envars = System.getenv();
+        Map<String, String> envars = System.getenv();
         mqttClientID = envars.getOrDefault("MQTT_CLIENT_ID", "solar_server");
 //        broker = envars.getOrDefault("MQTT_BROKER", "ssl://s5f11317.ala.us-east-1.emqxsl.com:8883");
 //        username = envars.getOrDefault("MQTT_USERNAME", "home@fiedlervickery.com");
@@ -27,6 +28,13 @@ public class MqttHandler {
         broker = envars.getOrDefault("MQTT_BROKER", "tcp://192.168.211.13:1883");
         username = envars.get("MQTT_USERNAME");
         password = envars.get("MQTT_PASSWORD");
+    }
+
+    public MqttHandler(String broker, String mqttClientID, String username, String password) {
+        this.broker = broker;
+        this.mqttClientID = mqttClientID;
+        this.username = username;
+        this.password = password;
     }
 
     public boolean connect() {
@@ -69,24 +77,25 @@ public class MqttHandler {
         }
     }
 
-    public TimerTask getPollingTask(MqttDataProvider[] dataProviders) {
+    public static TimerTask getPollingTask(List<MqttHandler> handlers, MqttDataProvider[] dataProviders) {
         return new TimerTask() {
             public void run() {
-                if (!client.isConnected()) {
-                    connect();
-                }
                 System.out.println("Started Sending");
                 for (MqttDataProvider dataProvider : dataProviders) {
                     MqttPayload[] payloads = dataProvider.getPayloads();
                     for (MqttPayload data : payloads) {
+                        if (data.isDuplicate()) continue;
                         MqttMessage message = data.getMqttMessage();
-                        message.setQos(qos);
-                        try {
-                            if (!data.isDuplicate()) {
-                                client.publish(data.getMqttTopic(), message);
+                        for (MqttHandler handler : handlers) {
+                            if (!handler.client.isConnected()) {
+                                handler.connect();
                             }
-                        } catch (MqttException e) {
-                            logger.log(Level.SEVERE, "Failed to publish message", e);
+                            message.setQos(handler.qos);
+                            try {
+                                handler.client.publish(data.getMqttTopic(), message);
+                            } catch (MqttException e) {
+                                handler.logger.log(Level.SEVERE, "Failed to publish message", e);
+                            }
                         }
                     }
                 }

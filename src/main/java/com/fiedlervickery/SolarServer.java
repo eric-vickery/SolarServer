@@ -6,6 +6,8 @@ import com.fiedlervickery.combox.ComboxDevice;
 import com.fiedlervickery.mqtt.MqttDataProvider;
 import com.fiedlervickery.mqtt.MqttHandler;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Timer;
 
 public class SolarServer {
@@ -60,12 +62,27 @@ public class SolarServer {
 		BrultechDevice dashbox = new BrultechDevice();
 		dashboxTimer.scheduleAtFixedRate(dashbox.getPollingTask(), 250, dashboxPollingFreq);
 
-		// Setup Mqtt
-		Timer mqttTimer = new Timer();
-		MqttHandler mqttHandler = new MqttHandler();
-		mqttHandler.connect();
+		// Setup Mqtt — primary handler from base env vars, additional handlers from MQTT_BROKER_2, MQTT_BROKER_3, ...
 		MqttDataProvider[] dataProviders = {combox, dashbox};
-		mqttTimer.scheduleAtFixedRate(mqttHandler.getPollingTask(dataProviders), 1000, mqttPublishingFreq);
+		List<MqttHandler> mqttHandlers = new ArrayList<>();
+
+		MqttHandler primaryHandler = new MqttHandler();
+		primaryHandler.connect();
+		mqttHandlers.add(primaryHandler);
+
+		for (int i = 2; ; i++) {
+			String extraBroker = envars.get("MQTT_BROKER_" + i);
+			if (extraBroker == null) break;
+			String extraClientId = envars.getOrDefault("MQTT_CLIENT_ID_" + i, "solar_server_" + i);
+			String extraUsername = envars.get("MQTT_USERNAME_" + i);
+			String extraPassword = envars.get("MQTT_PASSWORD_" + i);
+			MqttHandler handler = new MqttHandler(extraBroker, extraClientId, extraUsername, extraPassword);
+			handler.connect();
+			mqttHandlers.add(handler);
+		}
+
+		Timer mqttTimer = new Timer();
+		mqttTimer.scheduleAtFixedRate(MqttHandler.getPollingTask(mqttHandlers, dataProviders), 1000, mqttPublishingFreq);
 
 		// Setup Analyzer
 		Timer solarAnalyzerTimer = new Timer();
@@ -86,7 +103,7 @@ public class SolarServer {
 		combox.disconnect();
 		dashboxTimer.cancel();
 		mqttTimer.cancel();
-		mqttHandler.disconnect();
+		mqttHandlers.forEach(MqttHandler::disconnect);
 		solarAnalyzerTimer.cancel();
 		System.exit(0);
 	}
