@@ -1,0 +1,153 @@
+package com.fiedlervickery.combox;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fiedlervickery.mqtt.MqttPayload;
+import com.fiedlervickery.mqtt.MqttDataProvider;
+import de.re.easymodbus.exceptions.ModbusException;
+import de.re.easymodbus.modbusclient.ModbusClient;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.TimerTask;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+public class ComboxDevice implements MqttDataProvider {
+	private Registers registers;
+	private boolean connected = false;
+	private ModbusClient modbusClient;
+
+	private final Logger logger = Logger.getLogger("com.fiedlervickery.SolarServer.Combox");
+
+	public ComboxDevice() {
+		// Load the registers
+		ObjectMapper mapper = new ObjectMapper();
+		try {
+			registers = mapper.readValue(getRegistersFile(), Registers.class);
+		} catch (IOException e) {
+			logger.severe("Error reading register file");
+//			System.out.println("Error reading register file");
+		}
+	}
+
+	public boolean connect() {
+		java.util.Map<String, String> envars = System.getenv();
+		String address = envars.getOrDefault("COMBOX_ADDRESS", "192.168.211.10");
+		int port = Integer.parseInt(envars.getOrDefault("COMBOX_PORT", "502"));
+
+		try {
+			if (modbusClient == null) {
+				if (address != null) {
+					modbusClient = new ModbusClient(address, port);
+					modbusClient.Connect();
+					connected = modbusClient.isConnected();
+					return connected;
+				}
+			}
+		} catch (Exception e) {
+			logger.severe("Error connecting to COMBOX");
+//			System.out.println(e.toString());
+		}
+		return false;
+	}
+
+	public void disconnect() {
+		try {
+			modbusClient.Disconnect();
+		} catch (IOException e) {
+			logger.warning("Failed to disconnect from combox " + e.toString());
+		}
+	}
+
+	public boolean isConnected() {
+		return connected;
+	}
+
+	public TimerTask getPollingTask() {
+		return new TimerTask() {
+			public void run() {
+				if (!connected) {
+					connect();
+				}
+				for (Register register : registers.getRegisters().values()) {
+					switch (register.getType()) {
+						case "Int":
+							register.setData(getInt(register.getName()));
+							break;
+						case "Float":
+							register.setData(getFloat(register.getName()));
+							break;
+					}
+				}
+			}
+		};
+	}
+
+	float getFloat(String registerName) {
+		if (connected) {
+			int data;
+			Register register = registers.getRegisters().get(registerName);
+			if (register != null) {
+				data = getInt(registerName);
+				return ((float)data * register.getScale()) + register.getOffset();
+			}
+		}
+		return 0.0F;
+	}
+
+	int getInt(String registerName) {
+		if (connected) {
+			int[] data = null;
+			try {
+				data = readRegisters(registerName);
+			} catch (IOException | ModbusException e) {
+				logger.severe("Error reading register");
+				return 0;
+			}
+
+			if (data != null) {
+				int intValue = 0;
+
+				if (data.length == 2) {
+					int high = data[0] & 0xFFFF; // Ensure positive value
+					int low = data[1] & 0xFFFF;
+
+					intValue = (high << 16) | low;
+				} else {
+					intValue = data[0];
+				}
+				return intValue;
+			}
+		}
+		return 0;
+	}
+
+	int[] readRegisters(String registerName) throws IOException, ModbusException {
+		if (modbusClient != null) {
+			Register register = registers.getRegisters().get(registerName);
+			if (register != null) {
+				modbusClient.setUnitIdentifier(register.getDeviceID());
+				return modbusClient.ReadHoldingRegisters(register.getAddress(), register.getLength());
+			}
+		}
+		return null;
+	}
+
+	public static InputStream getRegistersFile() {
+		String resource = "Combox.json";
+
+		// this is the path within the jar file
+		InputStream input = ComboxDevice.class.getResourceAsStream("/resources/" + resource);
+		if (input == null) {
+			// this is how we load file within editor (eg eclipse)
+			input = ComboxDevice.class.getClassLoader().getResourceAsStream(resource);
+		}
+
+		return input;
+	}
+
+	@Override
+	public MqttPayload[] getPayloads() {
+		return registers.getRegisters().values().toArray(new MqttPayload[0]);
+	}
+}
