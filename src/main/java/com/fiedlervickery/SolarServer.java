@@ -23,7 +23,7 @@ public class SolarServer {
 	 *
 	 *  Timer Function for Combox
 	 *      Checks connection to Combox and reconnects if necessary
-	 *      Pulls all the data possible (at least that we have setup now)
+	 *      Pulls all the data possible (at least that we have set up now)
 	 *      Stores the data with a timestamp
 	 *          Initially in memory
 	 *          Later in a DB for further analysis
@@ -73,7 +73,7 @@ public class SolarServer {
 		for (int i = 2; ; i++) {
 			String extraBroker = envars.get("MQTT_BROKER_" + i);
 			if (extraBroker == null) break;
-			String extraClientId = envars.getOrDefault("MQTT_CLIENT_ID_" + i, "solar_server_" + i);
+			String extraClientId = envars.getOrDefault("MQTT_CLIENT_ID_" + i, "solar_server");
 			String extraUsername = envars.get("MQTT_USERNAME_" + i);
 			String extraPassword = envars.get("MQTT_PASSWORD_" + i);
 			MqttHandler handler = new MqttHandler(extraBroker, extraClientId, extraUsername, extraPassword);
@@ -91,10 +91,8 @@ public class SolarServer {
 
 		try {
 			Object lock = new Object();
-			synchronized (lock) {
-				while (true) {
-					lock.wait();
-				}
+			while (true) {
+				lock.wait();
 			}
 		} catch (InterruptedException _) {
 		}

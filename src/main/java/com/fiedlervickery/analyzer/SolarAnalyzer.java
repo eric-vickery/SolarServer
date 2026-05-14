@@ -24,7 +24,7 @@ public class SolarAnalyzer implements MqttDataProvider {
 	private static final int CHARGER_FLOAT = 773;
 	private static final int CHARGER_NO_FLOAT = 774;
 
-	private static final double MAX_SOLAR_POWER_AVAILABLE = 9600.0f;
+	private static final double MAX_SOLAR_POWER_AVAILABLE = 9400.0f;
 	private static final double MAX_POWER_AVAILABLE_TO_EV_CHARGER = 7200.0f;
 	private static final double STATE_OF_CHARGE_THRESHOLD = 90.0f;
 	private static final double BATTERY_VOLTAGE_HIGHER_THRESHOLD = 57.2f;
