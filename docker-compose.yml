@@ -1,0 +1,30 @@
+services:
+  solar-server:
+    build: .
+    image: solar-server:latest
+    restart: unless-stopped
+    environment:
+      # Device addresses
+      - COMBOX_ADDRESS=192.168.211.10
+      - COMBOX_PORT=502
+      - DASHBOX_HOST=dashbox.internal.fiedlervickery.com
+
+      # Polling frequencies (milliseconds)
+      - COMBOX_POLLING_FREQ=2000
+      - DASHBOX_POLLING_FREQ=2000
+      - MQTT_PUBLISHING_FREQ=5000
+      - ANALYZER_CALCULATION_FREQ=1500
+
+      # MQTT broker — set MQTT_CONSOLE_MODE=true to print to stdout instead
+      - MQTT_CONSOLE_MODE=false
+      - MQTT_BROKER=tcp://192.168.211.3:1883
+      - MQTT_CLIENT_ID=solar_server
+      # - MQTT_USERNAME=
+      # - MQTT_PASSWORD=
+
+      # Optional second broker
+      # - MQTT_BROKER_2=ssl://your-cloud-broker.com:8883
+      # - MQTT_CLIENT_ID_2=solar_server_cloud
+      # - MQTT_USERNAME_2=
+      # - MQTT_PASSWORD_2=
+    network_mode: host

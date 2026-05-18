@@ -87,10 +87,9 @@ public class SolarServer {
 			for (int i = 2; ; i++) {
 				String extraBroker = envars.get("MQTT_BROKER_" + i);
 				if (extraBroker == null) break;
-				String extraClientId = envars.getOrDefault("MQTT_CLIENT_ID_" + i, "solar_server_" + i);
 				String extraUsername = envars.get("MQTT_USERNAME_" + i);
 				String extraPassword = envars.get("MQTT_PASSWORD_" + i);
-				MqttHandler handler = new MqttHandler(extraBroker, extraClientId, extraUsername, extraPassword);
+				MqttHandler handler = new MqttHandler(extraBroker, extraUsername, extraPassword);
 				handler.connect();
 				mqttPublishers.add(handler);
 			}
