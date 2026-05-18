@@ -3,12 +3,15 @@ package com.fiedlervickery;
 import com.fiedlervickery.analyzer.SolarAnalyzer;
 import com.fiedlervickery.brultech.BrultechDevice;
 import com.fiedlervickery.combox.ComboxDevice;
+import com.fiedlervickery.mqtt.ConsoleMqttHandler;
 import com.fiedlervickery.mqtt.MqttDataProvider;
 import com.fiedlervickery.mqtt.MqttHandler;
+import com.fiedlervickery.mqtt.MqttPublisher;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Timer;
+import java.util.concurrent.CountDownLatch;
 
 public class SolarServer {
 
@@ -62,47 +65,58 @@ public class SolarServer {
 		BrultechDevice dashbox = new BrultechDevice();
 		dashboxTimer.scheduleAtFixedRate(dashbox.getPollingTask(), 250, dashboxPollingFreq);
 
-		// Setup Mqtt — primary handler from base env vars, additional handlers from MQTT_BROKER_2, MQTT_BROKER_3, ...
-		MqttDataProvider[] dataProviders = {combox, dashbox};
-		List<MqttHandler> mqttHandlers = new ArrayList<>();
+		// Setup Analyzer (created early so it can be included in the MQTT data providers)
+		Timer solarAnalyzerTimer = new Timer();
+		SolarAnalyzer solarAnalyzer = new SolarAnalyzer();
 
-		MqttHandler primaryHandler = new MqttHandler();
-		primaryHandler.connect();
-		mqttHandlers.add(primaryHandler);
+		// Setup Mqtt
+		// Set MQTT_CONSOLE_MODE=true to print all payloads to stdout instead of sending to a broker.
+		MqttDataProvider[] dataProviders = {combox, dashbox, solarAnalyzer};
+		List<MqttPublisher> mqttPublishers = new ArrayList<>();
 
-		for (int i = 2; ; i++) {
-			String extraBroker = envars.get("MQTT_BROKER_" + i);
-			if (extraBroker == null) break;
-			String extraClientId = envars.getOrDefault("MQTT_CLIENT_ID_" + i, "solar_server");
-			String extraUsername = envars.get("MQTT_USERNAME_" + i);
-			String extraPassword = envars.get("MQTT_PASSWORD_" + i);
-			MqttHandler handler = new MqttHandler(extraBroker, extraClientId, extraUsername, extraPassword);
-			handler.connect();
-			mqttHandlers.add(handler);
+		if (Boolean.parseBoolean(envars.getOrDefault("MQTT_CONSOLE_MODE", "false"))) {
+			ConsoleMqttHandler consoleHandler = new ConsoleMqttHandler();
+			consoleHandler.connect();
+			mqttPublishers.add(consoleHandler);
+		} else {
+			// Primary handler from base env vars; additional handlers from MQTT_BROKER_2, MQTT_BROKER_3, ...
+			MqttHandler primaryHandler = new MqttHandler();
+			primaryHandler.connect();
+			mqttPublishers.add(primaryHandler);
+
+			for (int i = 2; ; i++) {
+				String extraBroker = envars.get("MQTT_BROKER_" + i);
+				if (extraBroker == null) break;
+				String extraClientId = envars.getOrDefault("MQTT_CLIENT_ID_" + i, "solar_server_" + i);
+				String extraUsername = envars.get("MQTT_USERNAME_" + i);
+				String extraPassword = envars.get("MQTT_PASSWORD_" + i);
+				MqttHandler handler = new MqttHandler(extraBroker, extraClientId, extraUsername, extraPassword);
+				handler.connect();
+				mqttPublishers.add(handler);
+			}
 		}
 
 		Timer mqttTimer = new Timer();
-		mqttTimer.scheduleAtFixedRate(MqttHandler.getPollingTask(mqttHandlers, dataProviders), 1000, mqttPublishingFreq);
+		mqttTimer.scheduleAtFixedRate(MqttHandler.getPollingTask(mqttPublishers, dataProviders), 1000, mqttPublishingFreq);
 
-		// Setup Analyzer
-		Timer solarAnalyzerTimer = new Timer();
-		SolarAnalyzer solarAnalyzer = new SolarAnalyzer();
 		solarAnalyzerTimer.scheduleAtFixedRate(solarAnalyzer.getPollingTask(dataProviders), 1000, solarAnalyzerCalculationFreq);
 
-		try {
-			Object lock = new Object();
-			while (true) {
-				lock.wait();
-			}
-		} catch (InterruptedException _) {
-		}
+		CountDownLatch shutdown = new CountDownLatch(1);
 
-		comboxTimer.cancel();
-		combox.disconnect();
-		dashboxTimer.cancel();
-		mqttTimer.cancel();
-		mqttHandlers.forEach(MqttHandler::disconnect);
-		solarAnalyzerTimer.cancel();
-		System.exit(0);
+		Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+			comboxTimer.cancel();
+			combox.disconnect();
+			dashboxTimer.cancel();
+			mqttTimer.cancel();
+			mqttPublishers.forEach(MqttPublisher::disconnect);
+			solarAnalyzerTimer.cancel();
+			shutdown.countDown();
+		}));
+
+		try {
+			shutdown.await();
+		} catch (InterruptedException _) {
+			Thread.currentThread().interrupt();
+		}
 	}
 }

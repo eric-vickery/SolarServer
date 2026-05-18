@@ -9,7 +9,7 @@ import java.util.TimerTask;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
-public class MqttHandler {
+public class MqttHandler implements MqttPublisher {
     private final Logger logger = Logger.getLogger("com.fiedlervickery.SolarServer.MQTT");
     private MqttClient client;
     private final String mqttClientID;
@@ -21,11 +21,12 @@ public class MqttHandler {
 
     public MqttHandler() {
         Map<String, String> envars = System.getenv();
-        mqttClientID = envars.getOrDefault("MQTT_CLIENT_ID", "solar_server");
+        mqttClientID = envars.getOrDefault("MQTT_CLIENT_ID", "combox_server");
 //        broker = envars.getOrDefault("MQTT_BROKER", "ssl://s5f11317.ala.us-east-1.emqxsl.com:8883");
 //        username = envars.getOrDefault("MQTT_USERNAME", "home@fiedlervickery.com");
 //        password = envars.getOrDefault("MQTT_PASSWORD", "@hcnhY4zEvvGamr");
-        broker = envars.getOrDefault("MQTT_BROKER", "tcp://192.168.211.13:1883");
+//        broker = envars.getOrDefault("MQTT_BROKER", "tcp://192.168.211.13:1883");
+        broker = envars.getOrDefault("MQTT_BROKER", "tcp://192.168.211.3:1883");
         username = envars.get("MQTT_USERNAME");
         password = envars.get("MQTT_PASSWORD");
     }
@@ -59,12 +60,7 @@ public class MqttHandler {
 
             return client.isConnected();
         } catch (MqttException me) {
-            System.out.println("reason " + me.getReasonCode());
-            System.out.println("msg " + me.getMessage());
-            System.out.println("loc " + me.getLocalizedMessage());
-            System.out.println("cause " + me.getCause());
-            System.out.println("excep " + me);
-            me.printStackTrace();
+            logger.log(Level.SEVERE, me.getMessage(), me);
             return false;
         }
     }
@@ -77,25 +73,29 @@ public class MqttHandler {
         }
     }
 
-    public static TimerTask getPollingTask(List<MqttHandler> handlers, MqttDataProvider[] dataProviders) {
+    @Override
+    public void publish(String topic, MqttMessage message) {
+        if (!client.isConnected()) {
+            connect();
+        }
+        message.setQos(qos);
+        try {
+            client.publish(topic, message);
+        } catch (MqttException e) {
+            logger.log(Level.SEVERE, "Failed to publish message", e);
+        }
+    }
+
+    public static TimerTask getPollingTask(List<MqttPublisher> publishers, MqttDataProvider[] dataProviders) {
         return new TimerTask() {
             public void run() {
                 System.out.println("Started Sending");
                 for (MqttDataProvider dataProvider : dataProviders) {
-                    MqttPayload[] payloads = dataProvider.getPayloads();
-                    for (MqttPayload data : payloads) {
+                    for (MqttPayload data : dataProvider.getPayloads()) {
                         if (data.isDuplicate()) continue;
                         MqttMessage message = data.getMqttMessage();
-                        for (MqttHandler handler : handlers) {
-                            if (!handler.client.isConnected()) {
-                                handler.connect();
-                            }
-                            message.setQos(handler.qos);
-                            try {
-                                handler.client.publish(data.getMqttTopic(), message);
-                            } catch (MqttException e) {
-                                handler.logger.log(Level.SEVERE, "Failed to publish message", e);
-                            }
+                        for (MqttPublisher publisher : publishers) {
+                            publisher.publish(data.getMqttTopic(), message);
                         }
                     }
                 }
