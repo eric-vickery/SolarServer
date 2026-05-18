@@ -12,6 +12,7 @@ import java.time.LocalDate;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.TimerTask;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 public class SolarAnalyzer implements MqttDataProvider {
@@ -57,7 +58,11 @@ public class SolarAnalyzer implements MqttDataProvider {
     private Instant   dischargeDelayStart = Instant.MIN;
     private Instant   backoffStart        = Instant.MIN;
     private Instant   lastRampStep        = Instant.MIN;
+    private Instant   lastPeriodicLog     = Instant.MIN;
     private LocalDate lastResetDate       = LocalDate.now();
+
+    // Previous state tracked for transition logging
+    private boolean lastGateBlocked = true;
 
     private Map<String, MqttField>   fields;
     private Map<String, MqttPayload> comboxFields  = new HashMap<>();
@@ -77,6 +82,7 @@ public class SolarAnalyzer implements MqttDataProvider {
                 trackFullCharge();
                 calculateAvailableSolarPower();
                 publishState();
+                logPeriodicStatus();
             }
         };
     }
@@ -92,10 +98,26 @@ public class SolarAnalyzer implements MqttDataProvider {
         }
 
         // Gate: charger must be in an active charging state and battery voltage sufficient
-        if (!chargerAllowsEVCharging() || getCurrentBatteryVoltage() < voltageThreshold()) {
+        boolean chargerOk  = chargerAllowsEVCharging();
+        boolean voltageOk  = getCurrentBatteryVoltage() >= voltageThreshold();
+        if (!chargerOk || !voltageOk) {
+            if (!lastGateBlocked) {
+                lastGateBlocked = true;
+                if (!chargerOk) {
+                    logger.info(String.format("EV charging gated off - charger state: %s", chargerStatusName(getChargerStatus())));
+                } else {
+                    logger.info(String.format("EV charging gated off - battery voltage %.2fV below threshold %.2fV",
+                            getCurrentBatteryVoltage(), voltageThreshold()));
+                }
+            }
             currentAvailableSolar = 0.0;
             inDischargeDelay = false;
             return;
+        }
+        if (lastGateBlocked) {
+            lastGateBlocked = false;
+            logger.info(String.format("EV charging gate open - charger: %s, voltage: %.2fV",
+                    chargerStatusName(getChargerStatus()), getCurrentBatteryVoltage()));
         }
 
         // Once the battery has been fully charged and then dropped back below the minimum
@@ -161,9 +183,13 @@ public class SolarAnalyzer implements MqttDataProvider {
         // Ramp current output toward the computed target
         double target = computeTargetSolar();
         if (currentAvailableSolar < target) {
-            rampStep(RAMP_STEP_WATTS);
+            if (rampStep(RAMP_STEP_WATTS)) {
+                logger.info(String.format("Ramping up available solar to %.0f W (target %.0f W)", currentAvailableSolar, target));
+            }
         } else if (currentAvailableSolar > target) {
-            rampStep(-RAMP_STEP_WATTS);
+            if (rampStep(-RAMP_STEP_WATTS)) {
+                logger.info(String.format("Ramping down to match target - available solar %.0f W (target %.0f W)", currentAvailableSolar, target));
+            }
         }
         currentAvailableSolar = Math.max(0.0, Math.min(MAX_EV_CHARGER_WATTS, currentAvailableSolar));
     }
@@ -231,6 +257,8 @@ public class SolarAnalyzer implements MqttDataProvider {
         dischargeDelayStart       = Instant.MIN;
         backoffStart              = Instant.MIN;
         lastRampStep              = Instant.MIN;
+        lastPeriodicLog           = Instant.MIN;
+        lastGateBlocked           = true;
         lastResetDate             = today;
     }
 
@@ -238,6 +266,38 @@ public class SolarAnalyzer implements MqttDataProvider {
         if (!houseBatteryHitFullCharge && getCurrentBatteryStateOfCharge() >= MIN_SOC_FOR_EV_CHARGING) {
             logger.info("Battery reached full charge");
             houseBatteryHitFullCharge = true;
+        }
+    }
+
+    private void logPeriodicStatus() {
+        if (secondsSince(lastPeriodicLog) < 60.0) return;
+        lastPeriodicLog = Instant.now();
+        logger.log(Level.INFO,
+            "Status: PV={0}W | Battery={1}V / {2}A / {3}% SOC | EV={4}W | Target={5}W | Available={6}W | Charger={7} | {8}",
+            new Object[]{
+                String.format("%.0f", getCurrentTotalPowerFromSolar()),
+                String.format("%.1f", getCurrentBatteryVoltage()),
+                String.format("%.1f", getCurrentBatteryCurrent()),
+                String.format("%.1f", getCurrentBatteryStateOfCharge()),
+                String.format("%.0f", getEVChargerPower()),
+                String.format("%.0f", computeTargetSolar()),
+                String.format("%.0f", currentAvailableSolar),
+                chargerStatusName(getChargerStatus()),
+                givenUpForDay       ? "GIVEN_UP"
+                    : inDischargeBackoff ? "BACKOFF_" + numBackoffs
+                    : inDischargeDelay   ? "DISCHARGE_DELAY"
+                    : "NORMAL"
+            });
+    }
+
+    private String chargerStatusName(int status) {
+        switch (status) {
+            case CHARGER_BULK:         return "Bulk";
+            case CHARGER_ABSORB:       return "Absorb";
+            case CHARGER_FLOAT:        return "Float";
+            case CHARGER_EQUALIZE:     return "Equalize";
+            case CHARGER_NOT_CHARGING: return "Not Charging";
+            default:                   return "Unknown(" + status + ")";
         }
     }
 
@@ -276,8 +336,8 @@ public class SolarAnalyzer implements MqttDataProvider {
     }
 
     private double getCurrentBatteryVoltage() {
-        MqttPayload f = comboxFields.get("Battery Bank 1 Voltage");
-        return f != null ? f.getRawMessageAsDouble() : 0.0;
+        MqttPayload f = comboxFields.get("Output DC Voltage");
+        return f != null ? f.getRawMessageAsDouble()/1000 : 0.0;
     }
 
     private double getCurrentBatteryCurrent() {
@@ -346,7 +406,7 @@ public class SolarAnalyzer implements MqttDataProvider {
     }
 
     private static double secondsSince(Instant t) {
-        return Duration.between(t, Instant.now()).toMillis() / 1000.0;
+        return Duration.between(t, Instant.now()).toSeconds();
     }
 
     @Override
