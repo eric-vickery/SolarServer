@@ -37,18 +37,18 @@ public class ComboxDevice implements MqttDataProvider {
 		int port = Integer.parseInt(envars.getOrDefault("COMBOX_PORT", "502"));
 
 		try {
-			if (modbusClient == null) {
-				if (address != null) {
-					modbusClient = new ModbusClient(address, port);
-					modbusClient.Connect();
-					connected = modbusClient.isConnected();
-					return connected;
-				}
+			modbusClient = new ModbusClient(address, port);
+			modbusClient.Connect();
+			connected = modbusClient.isConnected();
+			if (connected) {
+				logger.info(String.format("Connected to Combox at %s:%d", address, port));
 			}
+			return connected;
 		} catch (Exception e) {
-			logger.severe("Error connecting to COMBOX");
+			connected = false;
+			logger.severe(String.format("Error connecting to Combox at %s:%d - %s", address, port, e.getMessage()));
+			return false;
 		}
-		return false;
 	}
 
 	public void disconnect() {
@@ -108,7 +108,8 @@ public class ComboxDevice implements MqttDataProvider {
 			try {
 				data = readRegisters(registerName);
 			} catch (IOException | ModbusException e) {
-				logger.severe("Error reading register");
+				connected = false;
+				logger.log(Level.SEVERE, String.format("Error reading register '%s' - marking disconnected", registerName), e);
 				return 0;
 			}
 
