@@ -1,5 +1,18 @@
 {
   "registers": {
+    "Last Published Time": {
+      "address": "0",
+      "name": "Last Published Time",
+      "type": "String",
+      "length": 18,
+      "readOnly": true,
+      "units": "",
+      "scale": 1,
+      "offset": 0,
+      "deviceId": "A",
+      "retainMqttMessage": true,
+      "mqttTopic": "combox/lastPublishedTime"
+    },
     "Maintenance Status": {
       "address": "003D",
       "name": "Maintenance Status",
@@ -323,7 +336,7 @@
       "offset": 0,
       "deviceId": "C9",
       "retainMqttMessage": true,
-      "mqttTopic": "combox/batteryVoltage"
+      "mqttTopic": "combox/batteryVoltageOld"
     },
     "Battery Temperature": {
       "address": "009A",
@@ -479,7 +492,7 @@
       "offset": 0,
       "deviceId": "C9",
       "retainMqttMessage": true,
-      "mqttTopic": "combox/batteryVoltage"
+      "mqttTopic": "combox/batteryBank1Voltage"
     },
     "Battery Bank 1 Current": {
       "address": "0202",
@@ -637,9 +650,9 @@
       "mqttTopic": "combox/chargerStatus"
     },
     "Output DC Voltage": {
-      "address": "58",
+      "address": "0058",
       "name": "Output DC Voltage",
-      "type": "Int",
+      "type": "Float",
       "length": 2,
       "readOnly": true,
       "units": "Volts",

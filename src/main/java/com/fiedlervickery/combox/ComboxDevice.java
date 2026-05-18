@@ -8,6 +8,8 @@ import de.re.easymodbus.modbusclient.ModbusClient;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.TimerTask;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -26,7 +28,6 @@ public class ComboxDevice implements MqttDataProvider {
 			registers = mapper.readValue(getRegistersFile(), Registers.class);
 		} catch (IOException e) {
 			logger.severe("Error reading register file");
-//			System.out.println("Error reading register file");
 		}
 	}
 
@@ -46,7 +47,6 @@ public class ComboxDevice implements MqttDataProvider {
 			}
 		} catch (Exception e) {
 			logger.severe("Error connecting to COMBOX");
-//			System.out.println(e.toString());
 		}
 		return false;
 	}
@@ -70,13 +70,20 @@ public class ComboxDevice implements MqttDataProvider {
 					connect();
 				}
 				for (Register register : registers.getRegisters().values()) {
-					switch (register.getType()) {
-						case "Int":
-							register.setData(getInt(register.getName()));
-							break;
-						case "Float":
-							register.setData(getFloat(register.getName()));
-							break;
+					// Special case for last update time
+					if (register.getName().compareTo("Last Published Time") == 0) {
+						SimpleDateFormat formatter = new SimpleDateFormat("MM/dd/yy hh:mm:ssa");
+						register.setData(formatter.format(new Date()));
+					}
+					else {
+						switch (register.getType()) {
+							case "Int":
+								register.setData(getInt(register.getName()));
+								break;
+							case "Float":
+								register.setData(getFloat(register.getName()));
+								break;
+						}
 					}
 				}
 			}

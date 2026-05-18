@@ -102,6 +102,14 @@ public class Register implements MqttPayload {
             else {
                 this.duplicate = true;
             }
+        } else if (data instanceof String) {
+            if (this.data == null || !((String)data).equals(((String)this.data))) {
+                this.data = data;
+                this.duplicate = false;
+            }
+            else {
+                this.duplicate = true;
+            }
         }
     }
 
@@ -152,6 +160,8 @@ public class Register implements MqttPayload {
             } else {
                 mqttMessage = new MqttMessage(String.format("%d", (Integer) data).getBytes());
             }
+        } else if (data instanceof String) {
+            mqttMessage = new MqttMessage(((String) data).getBytes());
         }
 
         mqttMessage.setRetained(retainMqttMessage);
@@ -172,6 +182,8 @@ public class Register implements MqttPayload {
             } else {
                 dataAsString = String.format("%d", (Integer) data);
             }
+        } else if (data instanceof String) {
+            dataAsString = String.format("%s", data);
         }
         return dataAsString;
     }
