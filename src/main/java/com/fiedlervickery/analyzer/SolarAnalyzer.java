@@ -33,14 +33,14 @@ public class SolarAnalyzer implements MqttDataProvider {
     private static final double MIN_SOC_FOR_EV_CHARGING     = 97.8;
 
     // How long to wait after first seeing negative amps before reacting (transient guard)
-    private static final double DISCHARGE_DELAY_SECONDS     = 5 * 60.0;
+    private static final double DISCHARGE_DELAY_SECONDS     = 3 * 60.0;
     // How long to hold at 0 W after each ramp-to-zero event
-    private static final double DISCHARGE_BACKOFF_SECONDS   = 15 * 60.0;
+    private static final double DISCHARGE_BACKOFF_SECONDS   = 10 * 60.0;
     // After this many backoffs, give up for the rest of the day
     private static final int    MAX_NUM_BACKOFFS             = 3;
 
-    private static final double RAMP_STEP_WATTS             = 500.0;
-    private static final double RAMP_STEP_INTERVAL_SECONDS  = 10.0;
+    private static final double RAMP_STEP_WATTS             = 250.0;
+    private static final double RAMP_STEP_INTERVAL_SECONDS  = 3.0;
 
     private final Logger logger = Logger.getLogger("com.fiedlervickery.SolarServer.analyzer");
 
@@ -337,7 +337,7 @@ public class SolarAnalyzer implements MqttDataProvider {
 
     private double getCurrentBatteryVoltage() {
         MqttPayload f = comboxFields.get("Output DC Voltage");
-        return f != null ? f.getRawMessageAsDouble()/1000 : 0.0;
+        return f != null ? f.getRawMessageAsDouble() : 0.0;
     }
 
     private double getCurrentBatteryCurrent() {
