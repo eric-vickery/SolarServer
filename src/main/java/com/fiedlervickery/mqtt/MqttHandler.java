@@ -87,7 +87,7 @@ public class MqttHandler implements MqttPublisher {
     public static TimerTask getPollingTask(List<MqttPublisher> publishers, MqttDataProvider[] dataProviders) {
         return new TimerTask() {
             public void run() {
-                System.out.println("Started Sending");
+//                System.out.println("Started Sending");
                 for (MqttDataProvider dataProvider : dataProviders) {
                     for (MqttPayload data : dataProvider.getPayloads()) {
                         if (data.isDuplicate()) continue;
@@ -97,7 +97,7 @@ public class MqttHandler implements MqttPublisher {
                         }
                     }
                 }
-                System.out.println("Finished Sending");
+//                System.out.println("Finished Sending");
             }
         };
     }
