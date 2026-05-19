@@ -12,28 +12,28 @@ import java.util.logging.Logger;
 public class MqttHandler implements MqttPublisher {
     private final Logger logger = Logger.getLogger("com.fiedlervickery.SolarServer.MQTT");
     private MqttClient client;
-    private final String mqttClientID = "solar_server";
+    private static final String mqttClientID = "solar_server";
     private final String broker;
+    private final String brokerName;
     private final String username;
     private final String password;
     private final int qos = 2;
 
-
     public MqttHandler() {
         Map<String, String> envars = System.getenv();
-//        mqttClientID = envars.getOrDefault("MQTT_CLIENT_ID", "combox_server");
-//        broker = envars.getOrDefault("MQTT_BROKER", "ssl://he3d52df.ala.us-east-1.emqxsl.com:8883");
-//        username = envars.getOrDefault("MQTT_USERNAME", "home@fiedlervickery.com");
-//        password = envars.getOrDefault("MQTT_PASSWORD", "@hcnhY4zEvvGamr");
-        broker = envars.getOrDefault("MQTT_BROKER", "tcp://192.168.211.3:1883");
-        username = envars.get("MQTT_USERNAME");
-        password = envars.get("MQTT_PASSWORD");
+        broker       = envars.get("MQTT_BROKER");
+        brokerName   = envars.get("MQTT_BROKER_NAME");
+        username     = envars.get("MQTT_USERNAME");
+        password     = envars.get("MQTT_PASSWORD");
+        logger.info( "MQTT Broker Name: " + brokerName);
     }
 
-    public MqttHandler(String broker, String username, String password) {
+    public MqttHandler(String broker, String brokerName, String username, String password) {
         this.broker = broker;
+        this.brokerName = brokerName;
         this.username = username;
         this.password = password;
+        logger.info("MQTT Broker Name: " + brokerName);
     }
 
     public boolean connect() {
