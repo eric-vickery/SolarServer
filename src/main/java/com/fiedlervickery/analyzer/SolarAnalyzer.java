@@ -30,6 +30,11 @@ public class SolarAnalyzer implements MqttDataProvider {
     private static final double BATTERY_VOLTAGE_LOW         = 52.0;
     // Watts; a small negative value is tolerated before we treat this as a real discharge
     private static final double BATTERY_DISCHARGE_LIMIT     = -175.0;
+    // Watts; battery must be charging above this to justify ramping up further.
+    // Below this (but still positive) we hold the current value — equilibrium found.
+    private static final double BATTERY_HOLD_THRESHOLD_WATTS       = 200.0;
+    // In float the charger only draws a trickle, so use a much smaller threshold.
+    private static final double BATTERY_HOLD_THRESHOLD_FLOAT_WATTS = 20.0;
     private static final double MIN_SOC_FOR_EV_CHARGING     = 97.8;
 
     // How long to wait after first seeing negative amps before reacting (transient guard)
@@ -65,7 +70,8 @@ public class SolarAnalyzer implements MqttDataProvider {
     private LocalDate lastResetDate       = LocalDate.now();
 
     // Previous state tracked for transition logging
-    private boolean lastGateBlocked = true;
+    private boolean lastGateBlocked       = true;
+    private boolean holdingAtEquilibrium  = false;
 
     private Map<String, MqttField>   fields;
     private Map<String, MqttPayload> comboxFields  = new HashMap<>();
@@ -119,6 +125,7 @@ public class SolarAnalyzer implements MqttDataProvider {
         }
         if (lastGateBlocked) {
             lastGateBlocked = false;
+            holdingAtEquilibrium = false;
             logger.info(String.format("EV charging gate open - charger: %s, voltage: %.2fV",
                     chargerStatusName(getChargerStatus()), getCurrentBatteryVoltage()));
         }
@@ -182,15 +189,32 @@ public class SolarAnalyzer implements MqttDataProvider {
             inDischargeDelay = false;
         }
 
-        // Ramp current output toward the computed target
-        double target = computeTargetSolar();
-        if (currentAvailableSolar < target) {
-            if (rampUp(target)) {
-                logger.info(String.format("Ramping up available solar to %.0f W (target %.0f W)", currentAvailableSolar, target));
-            }
-        } else if (currentAvailableSolar > target) {
+        double target         = computeTargetSolar();
+        double batteryPower   = getCurrentBatteryPower();
+        double holdThreshold  = getChargerStatus() == CHARGER_FLOAT
+                                    ? BATTERY_HOLD_THRESHOLD_FLOAT_WATTS
+                                    : BATTERY_HOLD_THRESHOLD_WATTS;
+
+        if (currentAvailableSolar > target) {
+            // We're above the computed target regardless of battery state — ramp down
             if (rampDown()) {
-                logger.info(String.format("Ramping down to match target - available solar %.0f W (target %.0f W)", currentAvailableSolar, target));
+                holdingAtEquilibrium = false;
+                logger.info(String.format("Ramping down to match target - %.0f W (target %.0f W)", currentAvailableSolar, target));
+            }
+        } else if (batteryPower >= holdThreshold) {
+            // Battery is charging strongly — there is headroom to offer more to the EV
+            if (holdingAtEquilibrium) {
+                logger.info(String.format("Battery surplus restored (%.0f W) - resuming ramp up", batteryPower));
+                holdingAtEquilibrium = false;
+            }
+            if (rampUp(target)) {
+                logger.info(String.format("Ramping up available solar to %.0f W (target %.0f W, battery %.0f W)", currentAvailableSolar, target, batteryPower));
+            }
+        } else {
+            // Battery is barely positive — hold current value, we are at equilibrium
+            if (!holdingAtEquilibrium) {
+                logger.info(String.format("Holding at equilibrium: %.0f W (battery only %.0f W surplus)", currentAvailableSolar, batteryPower));
+                holdingAtEquilibrium = true;
             }
         }
     }
@@ -263,6 +287,7 @@ public class SolarAnalyzer implements MqttDataProvider {
         lastRampStepDown          = Instant.MIN;
         lastPeriodicLog           = Instant.MIN;
         lastGateBlocked           = true;
+        holdingAtEquilibrium      = false;
         lastResetDate             = today;
     }
 
