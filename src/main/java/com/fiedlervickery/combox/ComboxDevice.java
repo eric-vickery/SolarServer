@@ -85,6 +85,9 @@ public class ComboxDevice implements MqttDataProvider {
 								break;
 						}
 					}
+					if (register.getName().compareTo("Battery Temperature Fahrenheit") == 0) {
+						register.setData(convertToFahrenheit((Float)(register.getData())));
+					}
 				}
 			}
 		};
@@ -128,6 +131,11 @@ public class ComboxDevice implements MqttDataProvider {
 			}
 		}
 		return 0;
+	}
+
+	private static Float convertToFahrenheit(Float temperatureInCelsius)
+	{
+		return (float)(temperatureInCelsius * 1.8 + 32);
 	}
 
 	int[] readRegisters(String registerName) throws IOException, ModbusException {

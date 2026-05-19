@@ -81,11 +81,6 @@ public class BrultechDevice implements MqttDataProvider {
 		};
 	}
 
-	private static double convertToFahrenheit(double temperatureInCelsius)
-	{
-		return temperatureInCelsius * 1.8 + 32;
-	}
-
 	private static double convertToCelsius(double temperatureInFahrenheit)
 	{
 		return ((temperatureInFahrenheit - 32) * 5) / 9;
