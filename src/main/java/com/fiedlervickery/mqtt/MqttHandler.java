@@ -97,7 +97,7 @@ public class MqttHandler implements MqttPublisher {
             public void run() {
                 for (MqttDataProvider dataProvider : dataProviders) {
                     for (MqttPayload data : dataProvider.getPayloads()) {
-                        if (data.isDuplicate()) continue;
+//                        if (data.isDuplicate()) continue;
                         publish(data.getMqttTopic(), data.getMqttMessage());
                     }
                 }

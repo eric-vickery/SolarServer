@@ -146,7 +146,7 @@
     "Load Power": {
       "address": "0062",
       "name": "Load Power",
-      "type": "Float",
+      "type": "Int",
       "length": 2,
       "readOnly": true,
       "units": "Watts",
@@ -351,6 +351,19 @@
       "retainMqttMessage": true,
       "mqttTopic": "combox/batteryTemperature"
     },
+    "Battery Temperature Fahrenheit": {
+      "address": "009A",
+      "name": "Battery Temperature Fahrenheit",
+      "type": "Float",
+      "length": 2,
+      "readOnly": true,
+      "units": "DegC",
+      "scale": 0.01,
+      "offset": -273,
+      "deviceId": "C9",
+      "retainMqttMessage": true,
+      "mqttTopic": "combox/batteryTemperatureF"
+    },
     "Battery Current Net": {
       "address": "009C",
       "name": "Battery Current Net",
@@ -518,7 +531,20 @@
       "offset": -273,
       "deviceId": "C9",
       "retainMqttMessage": true,
-      "mqttTopic": "combox/batteryTemperature"
+      "mqttTopic": "combox/batteryTemperatureC"
+    },
+    "Battery Temperature Fahrenheit": {
+      "address": "0204",
+      "name": "Battery Temperature Fahrenheit",
+      "type": "Float",
+      "length": 2,
+      "readOnly": true,
+      "units": "DegC",
+      "scale": 0.01,
+      "offset": -273,
+      "deviceId": "C9",
+      "retainMqttMessage": true,
+      "mqttTopic": "combox/batteryTemperatureF"
     },
     "Battery Bank 1 Charging Current": {
       "address": "0206",
