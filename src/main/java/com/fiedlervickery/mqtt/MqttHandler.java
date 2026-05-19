@@ -3,7 +3,6 @@ package com.fiedlervickery.mqtt;
 import org.eclipse.paho.client.mqttv3.*;
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence;
 
-import java.util.List;
 import java.util.Map;
 import java.util.TimerTask;
 import java.util.logging.Level;
@@ -17,23 +16,26 @@ public class MqttHandler implements MqttPublisher {
     private final String brokerName;
     private final String username;
     private final String password;
+    private final long publishFrequencyMs;
     private final int qos = 2;
 
     public MqttHandler() {
         Map<String, String> envars = System.getenv();
-        broker       = envars.get("MQTT_BROKER");
-        brokerName   = envars.get("MQTT_BROKER_NAME");
-        username     = envars.get("MQTT_USERNAME");
-        password     = envars.get("MQTT_PASSWORD");
-        logger.info( "MQTT Broker Name: " + brokerName);
+        broker             = envars.get("MQTT_BROKER");
+        brokerName         = envars.get("MQTT_BROKER_NAME");
+        username           = envars.get("MQTT_USERNAME");
+        password           = envars.get("MQTT_PASSWORD");
+        publishFrequencyMs = Long.parseLong(envars.getOrDefault("MQTT_PUBLISHING_FREQ", "5000"));
+        logger.info("MQTT Broker Name: " + brokerName + " | Publish frequency: " + publishFrequencyMs + "ms");
     }
 
-    public MqttHandler(String broker, String brokerName, String username, String password) {
-        this.broker = broker;
-        this.brokerName = brokerName;
-        this.username = username;
-        this.password = password;
-        logger.info("MQTT Broker Name: " + brokerName);
+    public MqttHandler(String broker, String brokerName, String username, String password, long publishFrequencyMs) {
+        this.broker             = broker;
+        this.brokerName         = brokerName;
+        this.username           = username;
+        this.password           = password;
+        this.publishFrequencyMs = publishFrequencyMs;
+        logger.info("MQTT Broker Name: " + brokerName + " | Publish frequency: " + publishFrequencyMs + "ms");
     }
 
     public boolean connect() {
@@ -84,20 +86,21 @@ public class MqttHandler implements MqttPublisher {
         }
     }
 
-    public static TimerTask getPollingTask(List<MqttPublisher> publishers, MqttDataProvider[] dataProviders) {
+    @Override
+    public long getPublishFrequencyMs() {
+        return publishFrequencyMs;
+    }
+
+    @Override
+    public TimerTask getPollingTask(MqttDataProvider[] dataProviders) {
         return new TimerTask() {
             public void run() {
-//                System.out.println("Started Sending");
                 for (MqttDataProvider dataProvider : dataProviders) {
                     for (MqttPayload data : dataProvider.getPayloads()) {
                         if (data.isDuplicate()) continue;
-                        MqttMessage message = data.getMqttMessage();
-                        for (MqttPublisher publisher : publishers) {
-                            publisher.publish(data.getMqttTopic(), message);
-                        }
+                        publish(data.getMqttTopic(), data.getMqttMessage());
                     }
                 }
-//                System.out.println("Finished Sending");
             }
         };
     }

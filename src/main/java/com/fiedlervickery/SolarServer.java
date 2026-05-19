@@ -51,7 +51,6 @@ public class SolarServer {
 		java.util.Map<String, String> envars = System.getenv();
 		long comboxPollingFreq = Long.parseLong(envars.getOrDefault("COMBOX_POLLING_FREQ", "2000"));
 		long dashboxPollingFreq = Long.parseLong(envars.getOrDefault("DASHBOX_POLLING_FREQ", "2000"));
-		long mqttPublishingFreq = Long.parseLong(envars.getOrDefault("MQTT_PUBLISHING_FREQ", "5000"));
 		long solarAnalyzerCalculationFreq = Long.parseLong(envars.getOrDefault("ANALYZER_CALCULATION_FREQ", "1500"));
 
 		// Setup Combox
@@ -71,6 +70,8 @@ public class SolarServer {
 
 		// Setup Mqtt
 		// Set MQTT_CONSOLE_MODE=true to print all payloads to stdout instead of sending to a broker.
+		// Each publisher runs on its own timer at its own frequency (MQTT_PUBLISHING_FREQ,
+		// MQTT_PUBLISHING_FREQ_2, MQTT_PUBLISHING_FREQ_3, ... — default 5000ms).
 		MqttDataProvider[] dataProviders = {combox, dashbox, solarAnalyzer};
 		List<MqttPublisher> mqttPublishers = new ArrayList<>();
 
@@ -84,20 +85,26 @@ public class SolarServer {
 			primaryHandler.connect();
 			mqttPublishers.add(primaryHandler);
 
+			long defaultFreq = Long.parseLong(envars.getOrDefault("MQTT_PUBLISHING_FREQ", "5000"));
 			for (int i = 2; ; i++) {
 				String extraBroker = envars.get("MQTT_BROKER_" + i);
 				if (extraBroker == null) break;
-				String extraBrokerName = envars.get("MQTT_BROKER_NAME_" + i);
-				String extraUsername = envars.get("MQTT_USERNAME_" + i);
-				String extraPassword = envars.get("MQTT_PASSWORD_" + i);
-				MqttHandler handler = new MqttHandler(extraBroker, extraBrokerName, extraUsername, extraPassword);
+				String extraBrokerName  = envars.get("MQTT_BROKER_NAME_" + i);
+				String extraUsername    = envars.get("MQTT_USERNAME_" + i);
+				String extraPassword    = envars.get("MQTT_PASSWORD_" + i);
+				long   extraFreq        = Long.parseLong(envars.getOrDefault("MQTT_PUBLISHING_FREQ_" + i, Long.toString(defaultFreq)));
+				MqttHandler handler = new MqttHandler(extraBroker, extraBrokerName, extraUsername, extraPassword, extraFreq);
 				handler.connect();
 				mqttPublishers.add(handler);
 			}
 		}
 
-		Timer mqttTimer = new Timer();
-		mqttTimer.scheduleAtFixedRate(MqttHandler.getPollingTask(mqttPublishers, dataProviders), 1000, mqttPublishingFreq);
+		List<Timer> mqttTimers = new ArrayList<>();
+		for (MqttPublisher publisher : mqttPublishers) {
+			Timer t = new Timer();
+			t.scheduleAtFixedRate(publisher.getPollingTask(dataProviders), 1000, publisher.getPublishFrequencyMs());
+			mqttTimers.add(t);
+		}
 
 		solarAnalyzerTimer.scheduleAtFixedRate(solarAnalyzer.getPollingTask(dataProviders), 1000, solarAnalyzerCalculationFreq);
 
@@ -107,7 +114,7 @@ public class SolarServer {
 			comboxTimer.cancel();
 			combox.disconnect();
 			dashboxTimer.cancel();
-			mqttTimer.cancel();
+			mqttTimers.forEach(Timer::cancel);
 			mqttPublishers.forEach(MqttPublisher::disconnect);
 			solarAnalyzerTimer.cancel();
 			shutdown.countDown();
