@@ -39,8 +39,10 @@ public class SolarAnalyzer implements MqttDataProvider {
     // After this many backoffs, give up for the rest of the day
     private static final int    MAX_NUM_BACKOFFS             = 3;
 
-    private static final double RAMP_STEP_WATTS             = 250.0;
-    private static final double RAMP_STEP_INTERVAL_SECONDS  = 3.0;
+    private static final double RAMP_UP_WATTS               = 250.0;
+    private static final double RAMP_UP_INTERVAL_SECONDS    = 3.0;
+    private static final double RAMP_DOWN_WATTS             = 500.0;
+    private static final double RAMP_DOWN_INTERVAL_SECONDS  = 2.0;
 
     private final Logger logger = Logger.getLogger("com.fiedlervickery.SolarServer.analyzer");
 
@@ -57,7 +59,8 @@ public class SolarAnalyzer implements MqttDataProvider {
     // Timing
     private Instant   dischargeDelayStart = Instant.MIN;
     private Instant   backoffStart        = Instant.MIN;
-    private Instant   lastRampStep        = Instant.MIN;
+    private Instant   lastRampStepUp      = Instant.MIN;
+    private Instant   lastRampStepDown    = Instant.MIN;
     private Instant   lastPeriodicLog     = Instant.MIN;
     private LocalDate lastResetDate       = LocalDate.now();
 
@@ -110,8 +113,8 @@ public class SolarAnalyzer implements MqttDataProvider {
                             getCurrentBatteryVoltage(), voltageThreshold()));
                 }
             }
-            currentAvailableSolar = 0.0;
             inDischargeDelay = false;
+            rampDown();
             return;
         }
         if (lastGateBlocked) {
@@ -125,7 +128,7 @@ public class SolarAnalyzer implements MqttDataProvider {
         if (houseBatteryHitFullCharge && getCurrentBatteryStateOfCharge() < MIN_SOC_FOR_EV_CHARGING) {
             logger.info("Battery SOC dropped below minimum after reaching full charge - giving up for the day");
             givenUpForDay = true;
-            currentAvailableSolar = 0.0;
+            rampDown();
             return;
         }
 
@@ -135,7 +138,7 @@ public class SolarAnalyzer implements MqttDataProvider {
                 logger.info("Discharge backoff period elapsed - resuming");
                 inDischargeBackoff = false;
             } else {
-                currentAvailableSolar = 0.0;
+                rampDown();
                 return;
             }
         }
@@ -163,12 +166,11 @@ public class SolarAnalyzer implements MqttDataProvider {
 
         // Guard window elapsed and battery is still discharging — ramp down
         inDischargeDelay = false;
-        if (rampStep(-RAMP_STEP_WATTS)) {
+        if (rampDown()) {
             logger.info(String.format("Battery still discharging - ramping down to %.0f W", currentAvailableSolar));
         }
 
         if (currentAvailableSolar <= 0.0) {
-            currentAvailableSolar = 0.0;
             enterBackoff();
         }
     }
@@ -183,15 +185,14 @@ public class SolarAnalyzer implements MqttDataProvider {
         // Ramp current output toward the computed target
         double target = computeTargetSolar();
         if (currentAvailableSolar < target) {
-            if (rampStep(RAMP_STEP_WATTS)) {
+            if (rampUp(target)) {
                 logger.info(String.format("Ramping up available solar to %.0f W (target %.0f W)", currentAvailableSolar, target));
             }
         } else if (currentAvailableSolar > target) {
-            if (rampStep(-RAMP_STEP_WATTS)) {
+            if (rampDown()) {
                 logger.info(String.format("Ramping down to match target - available solar %.0f W (target %.0f W)", currentAvailableSolar, target));
             }
         }
-        currentAvailableSolar = Math.max(0.0, Math.min(MAX_EV_CHARGER_WATTS, currentAvailableSolar));
     }
 
     /**
@@ -212,18 +213,20 @@ public class SolarAnalyzer implements MqttDataProvider {
         return Math.max(0.0, Math.min(MAX_EV_CHARGER_WATTS, target));
     }
 
-    /**
-     * Takes one ramp step of {@code delta} watts, but only if at least
-     * RAMP_STEP_INTERVAL_SECONDS have elapsed since the last step.
-     * Returns true if a step was taken.
-     */
-    private boolean rampStep(double delta) {
-        if (secondsSince(lastRampStep) < RAMP_STEP_INTERVAL_SECONDS) {
-            return false;
-        }
-        currentAvailableSolar += delta;
-        currentAvailableSolar = Math.max(0.0, currentAvailableSolar);
-        lastRampStep = Instant.now();
+    /** Steps up by RAMP_UP_WATTS toward {@code target}, rate-limited to RAMP_UP_INTERVAL_SECONDS. */
+    private boolean rampUp(double target) {
+        if (secondsSince(lastRampStepUp) < RAMP_UP_INTERVAL_SECONDS) return false;
+        currentAvailableSolar = Math.min(target, Math.min(MAX_EV_CHARGER_WATTS, currentAvailableSolar + RAMP_UP_WATTS));
+        lastRampStepUp = Instant.now();
+        return true;
+    }
+
+    /** Steps down by RAMP_DOWN_WATTS toward 0, rate-limited to RAMP_DOWN_INTERVAL_SECONDS. */
+    private boolean rampDown() {
+        if (currentAvailableSolar <= 0.0) return false;
+        if (secondsSince(lastRampStepDown) < RAMP_DOWN_INTERVAL_SECONDS) return false;
+        currentAvailableSolar = Math.max(0.0, currentAvailableSolar - RAMP_DOWN_WATTS);
+        lastRampStepDown = Instant.now();
         return true;
     }
 
@@ -256,7 +259,8 @@ public class SolarAnalyzer implements MqttDataProvider {
         numBackoffs               = 0;
         dischargeDelayStart       = Instant.MIN;
         backoffStart              = Instant.MIN;
-        lastRampStep              = Instant.MIN;
+        lastRampStepUp            = Instant.MIN;
+        lastRampStepDown          = Instant.MIN;
         lastPeriodicLog           = Instant.MIN;
         lastGateBlocked           = true;
         lastResetDate             = today;
