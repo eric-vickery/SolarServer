@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.Map;
 import java.util.TimerTask;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -69,6 +70,7 @@ public class ComboxDevice implements MqttDataProvider {
 				if (!connected) {
 					connect();
 				}
+
 				for (Register register : registers.getRegisters().values()) {
 					// Special case for last update time
 					if (register.getName().compareTo("Last Published Time") == 0) {
@@ -89,6 +91,12 @@ public class ComboxDevice implements MqttDataProvider {
 						register.setData(convertToFahrenheit((Float)(register.getData())));
 					}
 				}
+				// Special case to fix the battery power that doesn't seem to be reported correctly from the combox
+				Map<String, Register> tempRegisters = registers.getRegisters();
+				Register batteryPowerRegister = tempRegisters.get("Battery Bank 1 Power");
+				Register batteryVoltageRegister = tempRegisters.get("Output DC Voltage");
+				Register batteryCurrentRegister = tempRegisters.get("Battery Bank 1 Current");
+				batteryPowerRegister.setData((float)(batteryVoltageRegister.getData()) * (float)(batteryCurrentRegister.getData()));
 			}
 		};
 	}
