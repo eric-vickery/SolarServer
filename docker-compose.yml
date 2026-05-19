@@ -1,6 +1,10 @@
 services:
   solar-server:
-    build: .
+    build:
+      context: .
+      platforms:
+        - linux/amd64
+        - linux/arm64
     image: ericvic/solar-server:latest
     restart: unless-stopped
     env_file: SolarServer.env
