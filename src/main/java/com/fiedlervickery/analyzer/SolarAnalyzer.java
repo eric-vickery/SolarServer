@@ -119,7 +119,12 @@ public class SolarAnalyzer implements MqttDataProvider {
                             getCurrentBatteryVoltage(), voltageThreshold()));
                 }
             }
-            inDischargeDelay = false;
+            // Only reset the discharge delay when the charger state actually changed.
+            // A voltage dip is a symptom of discharging — clearing the flag here would
+            // restart the 3-minute transient guard every time the voltage briefly recovers.
+            if (!chargerOk) {
+                inDischargeDelay = false;
+            }
             rampDown();
             return;
         }
@@ -171,13 +176,17 @@ public class SolarAnalyzer implements MqttDataProvider {
             return;
         }
 
-        // Guard window elapsed and battery is still discharging — ramp down
-        inDischargeDelay = false;
+        // Guard window elapsed and battery is still discharging — ramp down.
+        // Do NOT reset inDischargeDelay here: keeping it true (with an already-elapsed
+        // dischargeDelayStart) means subsequent ticks skip the guard window check and
+        // keep ramping down every RAMP_DOWN_INTERVAL_SECONDS instead of restarting a
+        // fresh 3-minute delay on each 500 W step.
         if (rampDown()) {
             logger.info(String.format("Battery still discharging - ramping down to %.0f W", currentAvailableSolar));
         }
 
         if (currentAvailableSolar <= 0.0) {
+            inDischargeDelay = false;
             enterBackoff();
         }
     }
@@ -200,6 +209,13 @@ public class SolarAnalyzer implements MqttDataProvider {
             if (rampDown()) {
                 holdingAtEquilibrium = false;
                 logger.info(String.format("Ramping down to match target - %.0f W (target %.0f W)", currentAvailableSolar, target));
+            }
+        } else if (batteryPower < 0) {
+            // Battery is slightly negative (but above BATTERY_DISCHARGE_LIMIT) — nudge down
+            // to push it back positive rather than holding at a slight discharge.
+            if (rampDown()) {
+                holdingAtEquilibrium = false;
+                logger.info(String.format("Battery slightly negative (%.0f W) - ramping down to %.0f W", batteryPower, currentAvailableSolar));
             }
         } else if (batteryPower >= holdThreshold) {
             // Battery is charging strongly — there is headroom to offer more to the EV
@@ -233,7 +249,9 @@ public class SolarAnalyzer implements MqttDataProvider {
         double houseLoad = getCurrentTotalPowerFromSolar()
                 - getEVChargerPower()
                 - getCurrentBatteryPower();
-        double target = MAX_SOLAR_WATTS - houseLoad;
+        // Take out some or all of the power going to the battery so that if we are in bulk
+        // the battery will continue to charge at a decent rate
+        double target = MAX_SOLAR_WATTS - houseLoad - getCurrentBatteryPowerBasedOnChargerState();
         return Math.max(0.0, Math.min(MAX_EV_CHARGER_WATTS, target));
     }
 
@@ -376,6 +394,16 @@ public class SolarAnalyzer implements MqttDataProvider {
 
     private double getCurrentBatteryPower() {
         return getCurrentBatteryCurrent() * getCurrentBatteryVoltage();
+    }
+
+    private double getCurrentBatteryPowerBasedOnChargerState() {
+        double currentBatteryPower = getCurrentBatteryPower();
+        int status = getChargerStatus();
+
+        if (status == CHARGER_BULK) {
+            return currentBatteryPower/2;
+        }
+        return currentBatteryPower;
     }
 
     private double getCurrentBatteryStateOfCharge() {
