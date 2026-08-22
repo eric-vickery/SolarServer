@@ -48,6 +48,9 @@ public class SolarAnalyzer implements MqttDataProvider {
     private static final double RAMP_UP_INTERVAL_SECONDS    = 3.0;
     private static final double RAMP_DOWN_WATTS             = 500.0;
     private static final double RAMP_DOWN_INTERVAL_SECONDS  = 2.0;
+    // How long to wait after a ramp-up step before allowing a ramp-down due to slight
+    // negativity — gives the EV charger and battery time to respond to the new setpoint.
+    private static final double RAMP_STABILIZATION_SECONDS  = 20.0;
 
     private final Logger logger = Logger.getLogger("com.fiedlervickery.SolarServer.analyzer");
 
@@ -210,9 +213,12 @@ public class SolarAnalyzer implements MqttDataProvider {
                 holdingAtEquilibrium = false;
                 logger.info(String.format("Ramping down to match target - %.0f W (target %.0f W)", currentAvailableSolar, target));
             }
-        } else if (batteryPower < 0) {
+        } else if (batteryPower < 0
+                && secondsSince(lastRampStepUp) >= RAMP_STABILIZATION_SECONDS
+                && secondsSince(lastRampStepDown) >= RAMP_STABILIZATION_SECONDS) {
             // Battery is slightly negative (but above BATTERY_DISCHARGE_LIMIT) — nudge down
-            // to push it back positive rather than holding at a slight discharge.
+            // one step and then wait the full stabilization window before stepping again,
+            // giving the system time to recover before we ramp down further.
             if (rampDown()) {
                 holdingAtEquilibrium = false;
                 logger.info(String.format("Battery slightly negative (%.0f W) - ramping down to %.0f W", batteryPower, currentAvailableSolar));

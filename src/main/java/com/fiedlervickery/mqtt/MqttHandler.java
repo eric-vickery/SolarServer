@@ -12,6 +12,7 @@ public class MqttHandler implements MqttPublisher {
     private final Logger logger = Logger.getLogger("com.fiedlervickery.SolarServer.MQTT");
     private MqttClient client;
     private static final String mqttClientID = "solar_server";
+    // ssl://he3d52df.ala.us-east-1.emqxsl.com:8883
     private final String broker;
     private final String brokerName;
     private final String username;
