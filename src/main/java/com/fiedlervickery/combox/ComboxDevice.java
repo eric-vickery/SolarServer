@@ -34,7 +34,10 @@ public class ComboxDevice implements MqttDataProvider {
 
 	public boolean connect() {
 		java.util.Map<String, String> envars = System.getenv();
-		String address = envars.getOrDefault("COMBOX_ADDRESS", "192.168.211.10");
+		String address = envars.get("COMBOX_ADDRESS");
+		if (address == null || address.isBlank()) {
+			throw new IllegalStateException("COMBOX_ADDRESS environment variable is required");
+		}
 		int port = Integer.parseInt(envars.getOrDefault("COMBOX_PORT", "502"));
 
 		try {

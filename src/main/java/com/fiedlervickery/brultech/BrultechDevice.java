@@ -21,7 +21,10 @@ public class BrultechDevice implements MqttDataProvider {
 
 	public BrultechDevice() {
 		java.util.Map<String, String> envars = System.getenv();
-		dashboxHost = envars.getOrDefault("DASHBOX_HOST", "dashbox.internal.fiedlervickery.com");
+		dashboxHost = envars.get("DASHBOX_HOST");
+		if (dashboxHost == null || dashboxHost.isBlank()) {
+			throw new IllegalStateException("DASHBOX_HOST environment variable is required");
+		}
 
 		populateFields();
 	}
