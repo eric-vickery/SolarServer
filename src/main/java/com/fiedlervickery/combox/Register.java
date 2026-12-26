@@ -14,6 +14,7 @@ public class Register implements MqttPayload {
     private static final int CHARGER_EQUALIZE = 772;
     private static final int CHARGER_FLOAT = 773;
     private static final int CHARGER_NO_FLOAT = 774;
+    private static final int CHARGER_ABSORB_EXIT_PENDING = 786;
 
     private final int address;
     private final String name;
@@ -126,6 +127,8 @@ public class Register implements MqttPayload {
                 return "Overcharge";
             case CHARGER_FLOAT:
                 return "Float";
+            case CHARGER_ABSORB_EXIT_PENDING:
+                return "Absorb Exit Pending";
             default:
                 return "Unknown";
         }

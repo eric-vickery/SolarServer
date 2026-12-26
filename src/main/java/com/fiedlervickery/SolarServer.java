@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Timer;
 import java.util.concurrent.CountDownLatch;
+import java.util.logging.Logger;
 
 public class SolarServer {
 
@@ -48,6 +49,10 @@ public class SolarServer {
 	 *		Come up with a dictionary that holds the topic and data together
 	 */
 	public static void main(String[] args) {
+		// The version comes from the jar manifest, so it is missing when run from compiled classes
+		String version = SolarServer.class.getPackage().getImplementationVersion();
+		Logger.getLogger("com.fiedlervickery.SolarServer").info("SolarServer version " + (version != null ? version : "development"));
+
 		java.util.Map<String, String> envars = System.getenv();
 		long comboxPollingFreq = Long.parseLong(envars.getOrDefault("COMBOX_POLLING_FREQ", "2000"));
 		long dashboxPollingFreq = Long.parseLong(envars.getOrDefault("DASHBOX_POLLING_FREQ", "2000"));

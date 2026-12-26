@@ -22,6 +22,6 @@ RUN mvn package -DskipTests -q
 # Runtime stage
 FROM eclipse-temurin:24-jre
 WORKDIR /app
-COPY --from=build /app/target/SolarServer-1.0-SNAPSHOT.jar app.jar
+COPY --from=build /app/target/SolarServer.jar app.jar
 
 ENTRYPOINT ["java", "-jar", "app.jar"]
