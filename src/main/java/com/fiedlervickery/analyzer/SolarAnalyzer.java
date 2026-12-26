@@ -50,13 +50,21 @@ public class SolarAnalyzer implements MqttDataProvider {
     // After this many backoffs, give up for the rest of the day
     private static final int    MAX_NUM_BACKOFFS             = 3;
 
-    private static final double RAMP_UP_WATTS               = 250.0;
-    private static final double RAMP_UP_INTERVAL_SECONDS    = 3.0;
+    // Equilibrium control: after a change, wait for the EV and system to settle, then correct by
+    // roughly the amount the battery is off, aiming to leave it slightly charging.
+    private static final double SETTLE_SECONDS              = 10.0;
+    private static final double BATTERY_SETPOINT_WATTS      = 125.0;
+    // Step down below this. A full battery takes very little, so it only has to stay non-negative.
+    private static final double BATTERY_MIN_WATTS           = 50.0;
+    private static final double BATTERY_MIN_FULL_WATTS      = 0.0;
+    private static final double MIN_STEP_WATTS              = 100.0;
+    // In float the surplus can't be measured (PV is throttled), so probe upward in bigger steps
+    private static final double MIN_STEP_UP_FLOAT_WATTS     = 250.0;
+    private static final double MAX_STEP_UP_WATTS           = 1000.0;
+    private static final double MAX_STEP_DOWN_WATTS         = 1500.0;
+    // Fast ramp-down used when gated, backed off, above target or persistently discharging
     private static final double RAMP_DOWN_WATTS             = 500.0;
     private static final double RAMP_DOWN_INTERVAL_SECONDS  = 2.0;
-    // How long to wait after a ramp-up step before allowing a ramp-down due to slight
-    // negativity — gives the EV charger and battery time to respond to the new setpoint.
-    private static final double RAMP_STABILIZATION_SECONDS  = 20.0;
 
     private static final DateTimeFormatter ZERO_REASON_TIME = DateTimeFormatter.ofPattern("MM/dd HH:mm");
     private static final String            NO_ZERO_REASON   = "none";
@@ -218,8 +226,12 @@ public class SolarAnalyzer implements MqttDataProvider {
         }
 
         if (secondsSince(dischargeDelayStart) < DISCHARGE_DELAY_SECONDS) {
-            // Still within the guard window; hold current output and wait
+            // Still within the guard window. Trim the output once the discharge has outlasted a
+            // short transient; the window only delays the full ramp to 0 and the backoff.
             setState(State.DISCHARGE_DELAY, String.format("battery %.0f W", getCurrentBatteryPower()));
+            if (secondsSince(dischargeDelayStart) >= SETTLE_SECONDS && isSettled() && stepDown(getCurrentBatteryPower())) {
+                logger.info(String.format("Battery discharging - stepping down to %.0f W", currentAvailableSolar));
+            }
             return;
         }
 
@@ -259,20 +271,16 @@ public class SolarAnalyzer implements MqttDataProvider {
                 holdingAtEquilibrium = false;
                 logger.info(String.format("Ramping down to match target - %.0f W (target %.0f W)", currentAvailableSolar, target));
             }
-        } else if (batteryPower < 0
-                && secondsSince(lastRampStepUp) >= RAMP_STABILIZATION_SECONDS
-                && secondsSince(lastRampStepDown) >= RAMP_STABILIZATION_SECONDS) {
-            // Battery is slightly negative (but above BATTERY_DISCHARGE_LIMIT) — nudge down
-            // one step and then wait the full stabilization window before stepping again,
-            // giving the system time to recover before we ramp down further.
+        } else if (batteryPower < minBatteryPower()) {
+            // Battery is not charging enough (but above BATTERY_DISCHARGE_LIMIT) — correct down
             if (currentAvailableSolar > 0.0) {
-                setState(State.RAMPING_DOWN, String.format("battery slightly negative (%.0f W)", batteryPower));
+                setState(State.RAMPING_DOWN, String.format("battery low (%.0f W)", batteryPower));
             } else {
                 setState(State.HOLDING, holdDetail(batteryPower, holdThreshold));
             }
-            if (rampDown()) {
+            if (isSettled() && stepDown(batteryPower)) {
                 holdingAtEquilibrium = false;
-                logger.info(String.format("Battery slightly negative (%.0f W) - ramping down to %.0f W", batteryPower, currentAvailableSolar));
+                logger.info(String.format("Battery low (%.0f W) - stepping down to %.0f W", batteryPower, currentAvailableSolar));
             }
         } else if (batteryPower >= holdThreshold) {
             // Battery is charging strongly — there is headroom to offer more to the EV
@@ -285,7 +293,8 @@ public class SolarAnalyzer implements MqttDataProvider {
             } else {
                 setState(State.AT_TARGET, String.format("target %.0f W", target));
             }
-            if (rampUp(target)) {
+            if (currentAvailableSolar < target && isSettled()) {
+                stepUp(target, batteryPower);
                 logger.info(String.format("Ramping up available solar to %.0f W (target %.0f W, battery %.0f W)", currentAvailableSolar, target, batteryPower));
             }
         } else {
@@ -318,11 +327,35 @@ public class SolarAnalyzer implements MqttDataProvider {
         return Math.max(0.0, Math.min(MAX_EV_CHARGER_WATTS, target));
     }
 
-    /** Steps up by RAMP_UP_WATTS toward {@code target}, rate-limited to RAMP_UP_INTERVAL_SECONDS. */
-    private boolean rampUp(double target) {
-        if (secondsSince(lastRampStepUp) < RAMP_UP_INTERVAL_SECONDS) return false;
-        currentAvailableSolar = Math.min(target, Math.min(MAX_EV_CHARGER_WATTS, currentAvailableSolar + RAMP_UP_WATTS));
+    /** True once the last change in either direction has had time to take effect. */
+    private boolean isSettled() {
+        return secondsSince(lastRampStepUp) >= SETTLE_SECONDS
+            && secondsSince(lastRampStepDown) >= SETTLE_SECONDS;
+    }
+
+    private double minBatteryPower() {
+        boolean full = getChargerStatus() == CHARGER_FLOAT
+                || getCurrentBatteryStateOfCharge() >= MIN_SOC_FOR_EV_CHARGING;
+        return full ? BATTERY_MIN_FULL_WATTS : BATTERY_MIN_WATTS;
+    }
+
+    /** Steps toward {@code target} by about the battery's surplus over the setpoint. */
+    private void stepUp(double target, double batteryPower) {
+        double minStep = getChargerStatus() == CHARGER_FLOAT ? MIN_STEP_UP_FLOAT_WATTS : MIN_STEP_WATTS;
+        double step    = Math.max(minStep, Math.min(MAX_STEP_UP_WATTS, batteryPower - BATTERY_SETPOINT_WATTS));
+        currentAvailableSolar = Math.min(target, Math.min(MAX_EV_CHARGER_WATTS, currentAvailableSolar + step));
         lastRampStepUp = Instant.now();
+    }
+
+    /** Steps down by about the battery's shortfall from the setpoint. */
+    private boolean stepDown(double batteryPower) {
+        if (currentAvailableSolar <= 0.0) return false;
+        // If the EV is drawing less than offered, cut from what it draws or the step has no effect
+        double evPower = getEVChargerPower();
+        double base    = evPower >= 500.0 ? Math.min(currentAvailableSolar, evPower) : currentAvailableSolar;
+        double step    = Math.max(MIN_STEP_WATTS, Math.min(MAX_STEP_DOWN_WATTS, BATTERY_SETPOINT_WATTS - batteryPower));
+        currentAvailableSolar = Math.max(0.0, base - step);
+        lastRampStepDown = Instant.now();
         return true;
     }
 

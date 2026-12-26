@@ -23,12 +23,12 @@ The MQTT data it publishes is consumed by the mobile app in [eric-vickery/solar-
 
 ### Analyzer behavior
 
-The target is `MAX_SOLAR_WATTS (9200) − house load − battery charge allowance`, clamped to 0–7200 W (the EV charger maximum). The published value ramps toward it (up 250 W every 3 s, down 500 W every 2 s). Safeguards:
+The target is `MAX_SOLAR_WATTS (9200) − house load − battery charge allowance`, clamped to 0–7200 W (the EV charger maximum). Below that cap the published value follows the battery: after each change it waits 10 s to settle, then steps up (at most 1000 W) or down (at most 1500 W) by about the amount needed to leave the battery charging at 125 W. Gates, backoffs and the cap ramp down 500 W every 2 s. Safeguards:
 
 - **Gate** – output drops to 0 unless the charger is in Bulk/Absorb/Absorb Exit Pending/Float/Equalize and battery voltage is above a threshold.
-- **Equilibrium hold** – ramp-up stops once the battery surplus falls below a threshold (smaller in Float).
-- **Slight-negative nudge** – if the battery is mildly negative, step down once and wait 20 s before another step.
-- **Discharge delay** – sustained discharge beyond −175 W for 3 minutes triggers a ramp to 0.
+- **Equilibrium hold** – no change while the battery is charging between 50 W and 200 W (0–20 W in Float; the lower limit is 0 W when full).
+- **Low-battery correction** – below that band, step down and let it settle.
+- **Discharge delay** – discharge beyond −175 W is trimmed after 10 s; if it lasts 3 minutes, ramp to 0.
 - **Backoff** – after ramping to 0, hold for 10 minutes. After 3 backoffs the analyzer gives up for the day.
 - **Full-charge rule** – once the battery has reached full charge, a drop in SOC below 97.8% gives up for the day.
 - **Midnight reset** – all state is cleared at midnight.
