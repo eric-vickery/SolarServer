@@ -25,6 +25,7 @@ The MQTT data it publishes is consumed by the mobile app in [eric-vickery/solar-
 
 The target is `MAX_SOLAR_WATTS (9200) − house load − battery charge allowance`, clamped to 0–7200 W (the EV charger maximum). Below that cap the published value follows the battery: after each change it waits 10 s to settle, then steps up (at most 1000 W) or down (at most 1500 W) by about the amount needed to leave the battery charging at 125 W. Gates, backoffs and the cap ramp down 500 W every 2 s. Safeguards:
 
+- **Combox read failures** – a poll is applied only if every register was read, so MQTT keeps the last good values and `combox/lastPublishedTime` shows their age. After 20 s without a good read the output is held, and after 60 s it drops to 0.
 - **Gate** – output drops to 0 unless the charger is in Bulk/Absorb/Absorb Exit Pending/Float/Equalize and battery voltage is above a threshold.
 - **Minimum output** – the output is either 0 or at least 2000 W, because the OpenEVSE needs about 6 A to start. It starts at 2000 W after a surplus has lasted 60 s, and after turning off stays off for 5 minutes. Outside Bulk the surplus can't be measured, so starting is a probe.
 - **Wait for the EV** – no raise until the EV has drawn within 500 W of the offer for 10 s.
@@ -47,7 +48,7 @@ Topics are retained. Combox topics are defined per register in `Combox.json` (e.
 - `dashbox/…` – circuit power (`main`, `evCharger`, `wellPump`, `dryer`, …) and `solarRoomTempF` / `solarRoomTempC`
 - `solarAnalyzer/availableSolarPower`, `inDischargeDelay`, `inDischargeBackoff`, `numberOfBackoffs`, `houseBatteryHitFullCharge`, `givenUpForDay`
 - `solarAnalyzer/targetSolar` – what would be offered if nothing held the output back
-- `solarAnalyzer/state` – one of `RAMPING_UP`, `RAMPING_DOWN`, `AT_TARGET`, `HOLDING`, `WAITING_FOR_EV`, `CONFIRMING_SURPLUS`, `RESTART_DELAY`, `GATED_CHARGER`, `GATED_VOLTAGE`, `DISCHARGE_DELAY`, `BACKOFF`, `GIVEN_UP_SOC`, `GIVEN_UP_BACKOFFS`
+- `solarAnalyzer/state` – one of `RAMPING_UP`, `RAMPING_DOWN`, `AT_TARGET`, `HOLDING`, `WAITING_FOR_EV`, `CONFIRMING_SURPLUS`, `RESTART_DELAY`, `NO_COMBOX_DATA`, `GATED_CHARGER`, `GATED_VOLTAGE`, `DISCHARGE_DELAY`, `BACKOFF`, `GIVEN_UP_SOC`, `GIVEN_UP_BACKOFFS`
 - `solarAnalyzer/stateDetail` – the reason for the state, with the numbers
 - `solarAnalyzer/lastZeroReason` – when and why the output last dropped to 0 (`none` after a restart or the daily reset)
 

@@ -9,7 +9,10 @@ import de.re.easymodbus.modbusclient.ModbusClient;
 import java.io.IOException;
 import java.io.InputStream;
 import java.text.SimpleDateFormat;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TimerTask;
 import java.util.logging.Level;
@@ -19,6 +22,7 @@ public class ComboxDevice implements MqttDataProvider {
 	private Registers registers;
 	private boolean connected = false;
 	private ModbusClient modbusClient;
+	private volatile Instant lastGoodRead = Instant.MIN;
 
 	private final Logger logger = Logger.getLogger("com.fiedlervickery.SolarServer.Combox");
 
@@ -70,78 +74,104 @@ public class ComboxDevice implements MqttDataProvider {
 	public TimerTask getPollingTask() {
 		return new TimerTask() {
 			public void run() {
-				if (!connected) {
-					connect();
+				try {
+					pollRegisters();
+				} catch (IOException | ModbusException e) {
+					// Already logged by getInt. Keep the last good values and try again next poll
+				} catch (RuntimeException e) {
+					// Letting this escape would end the timer and stop all further polling
+					connected = false;
+					logger.log(Level.SEVERE, "Combox poll failed - keeping the last good values", e);
 				}
-
-				for (Register register : registers.getRegisters().values()) {
-					// Special case for last update time
-					if (register.getName().compareTo("Last Published Time") == 0) {
-						SimpleDateFormat formatter = new SimpleDateFormat("MM/dd/yy hh:mm:ssa");
-						register.setData(formatter.format(new Date()));
-					}
-					else {
-						switch (register.getType()) {
-							case "Int":
-								register.setData(getInt(register.getName()));
-								break;
-							case "Float":
-								register.setData(getFloat(register.getName()));
-								break;
-						}
-					}
-					if (register.getName().compareTo("Battery Temperature Fahrenheit") == 0) {
-						register.setData(convertToFahrenheit((Float)(register.getData())));
-					}
-				}
-				// Special case to fix the battery power that doesn't seem to be reported correctly from the combox
-				Map<String, Register> tempRegisters = registers.getRegisters();
-				Register batteryPowerRegister = tempRegisters.get("Battery Bank 1 Power");
-				Register batteryVoltageRegister = tempRegisters.get("Output DC Voltage");
-				Register batteryCurrentRegister = tempRegisters.get("Battery Bank 1 Current");
-				batteryPowerRegister.setData((float)(batteryVoltageRegister.getData()) * (float)(batteryCurrentRegister.getData()));
 			}
 		};
 	}
 
-	float getFloat(String registerName) {
-		if (connected) {
-			int data;
-			Register register = registers.getRegisters().get(registerName);
-			if (register != null) {
-				data = getInt(registerName);
-				return ((float)data * register.getScale()) + register.getOffset();
+	/** Applies a poll only if every register was read, so a failure never publishes zeros. */
+	private void pollRegisters() throws IOException, ModbusException {
+		if (!connected) {
+			closeConnection();
+			if (!connect()) {
+				return;
 			}
+		}
+
+		Map<Register, Object> values = new LinkedHashMap<>();
+		for (Register register : registers.getRegisters().values()) {
+			// Special case for last update time
+			if (register.getName().compareTo("Last Published Time") == 0) {
+				SimpleDateFormat formatter = new SimpleDateFormat("MM/dd/yy hh:mm:ssa");
+				values.put(register, formatter.format(new Date()));
+			}
+			else if (register.getName().compareTo("Battery Temperature Fahrenheit") == 0) {
+				values.put(register, convertToFahrenheit(getFloat(register.getName())));
+			}
+			else {
+				switch (register.getType()) {
+					case "Int":
+						values.put(register, getInt(register.getName()));
+						break;
+					case "Float":
+						values.put(register, getFloat(register.getName()));
+						break;
+				}
+			}
+		}
+		values.forEach(Register::setData);
+
+		// Special case to fix the battery power that doesn't seem to be reported correctly from the combox
+		Map<String, Register> tempRegisters = registers.getRegisters();
+		Register batteryPowerRegister = tempRegisters.get("Battery Bank 1 Power");
+		Register batteryVoltageRegister = tempRegisters.get("Output DC Voltage");
+		Register batteryCurrentRegister = tempRegisters.get("Battery Bank 1 Current");
+		batteryPowerRegister.setData((float)(batteryVoltageRegister.getData()) * (float)(batteryCurrentRegister.getData()));
+
+		lastGoodRead = Instant.now();
+	}
+
+	/** Seconds since every register was last read successfully; huge if that has never happened. */
+	public double secondsSinceLastGoodRead() {
+		return Duration.between(lastGoodRead, Instant.now()).toSeconds();
+	}
+
+	private void closeConnection() {
+		if (modbusClient == null) return;
+		try {
+			modbusClient.Disconnect();
+		} catch (Exception e) {
+			logger.fine("Error closing the old Combox connection " + e);
+		}
+	}
+
+	float getFloat(String registerName) throws IOException, ModbusException {
+		Register register = registers.getRegisters().get(registerName);
+		if (register != null) {
+			int data = getInt(registerName);
+			return ((float)data * register.getScale()) + register.getOffset();
 		}
 		return 0.0F;
 	}
 
-	int getInt(String registerName) {
-		if (connected) {
-			int[] data = null;
-			try {
-				data = readRegisters(registerName);
-			} catch (IOException | ModbusException e) {
-				connected = false;
-				logger.log(Level.SEVERE, String.format("Error reading register '%s' - marking disconnected", registerName), e);
-				return 0;
-			}
-
-			if (data != null) {
-				int intValue = 0;
-
-				if (data.length == 2) {
-					int high = data[0] & 0xFFFF; // Ensure positive value
-					int low = data[1] & 0xFFFF;
-
-					intValue = (high << 16) | low;
-				} else {
-					intValue = data[0];
-				}
-				return intValue;
-			}
+	int getInt(String registerName) throws IOException, ModbusException {
+		int[] data;
+		try {
+			data = readRegisters(registerName);
+		} catch (IOException | ModbusException e) {
+			connected = false;
+			logger.log(Level.SEVERE, String.format("Error reading register '%s' - marking disconnected", registerName), e);
+			throw e;
 		}
-		return 0;
+
+		if (data == null) {
+			return 0;
+		}
+		if (data.length == 2) {
+			int high = data[0] & 0xFFFF; // Ensure positive value
+			int low = data[1] & 0xFFFF;
+
+			return (high << 16) | low;
+		}
+		return data[0];
 	}
 
 	private static Float convertToFahrenheit(Float temperatureInCelsius)
@@ -175,6 +205,9 @@ public class ComboxDevice implements MqttDataProvider {
 
 	@Override
 	public MqttPayload[] getPayloads() {
-		return registers.getRegisters().values().toArray(new MqttPayload[0]);
+		// A register with no value yet would publish an empty message, which deletes the retained one
+		return registers.getRegisters().values().stream()
+				.filter(register -> register.getData() != null)
+				.toArray(MqttPayload[]::new);
 	}
 }
