@@ -5,11 +5,16 @@ import com.fiedlervickery.combox.ComboxDevice;
 import com.fiedlervickery.mqtt.MqttDataProvider;
 import com.fiedlervickery.mqtt.MqttField;
 import com.fiedlervickery.mqtt.MqttPayload;
+import com.fiedlervickery.mqtt.MqttTextField;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.TimerTask;
 import java.util.logging.Level;
@@ -53,10 +58,32 @@ public class SolarAnalyzer implements MqttDataProvider {
     // negativity — gives the EV charger and battery time to respond to the new setpoint.
     private static final double RAMP_STABILIZATION_SECONDS  = 20.0;
 
+    private static final DateTimeFormatter ZERO_REASON_TIME = DateTimeFormatter.ofPattern("MM/dd HH:mm");
+    private static final String            NO_ZERO_REASON   = "none";
+
+    // What the analyzer is doing, published as solarAnalyzer/state
+    private enum State {
+        RAMPING_UP,
+        RAMPING_DOWN,
+        AT_TARGET,
+        HOLDING,
+        GATED_CHARGER,
+        GATED_VOLTAGE,
+        DISCHARGE_DELAY,
+        BACKOFF,
+        GIVEN_UP_SOC,
+        GIVEN_UP_BACKOFFS
+    }
+
     private final Logger logger = Logger.getLogger("com.fiedlervickery.SolarServer.analyzer");
 
     // Published output
     private double currentAvailableSolar = 0.0;
+
+    // Why the published output has its current value
+    private State  state          = State.HOLDING;
+    private String stateDetail    = "starting up";
+    private String lastZeroReason = NO_ZERO_REASON;
 
     // State machine flags
     private boolean inDischargeDelay    = false;
@@ -77,9 +104,10 @@ public class SolarAnalyzer implements MqttDataProvider {
     private boolean lastGateBlocked       = true;
     private boolean holdingAtEquilibrium  = false;
 
-    private Map<String, MqttField>   fields;
-    private Map<String, MqttPayload> comboxFields  = new HashMap<>();
-    private Map<String, MqttPayload> dashboxFields = new HashMap<>();
+    private Map<String, MqttField>     fields;
+    private Map<String, MqttTextField> textFields;
+    private Map<String, MqttPayload>   comboxFields  = new HashMap<>();
+    private Map<String, MqttPayload>   dashboxFields = new HashMap<>();
 
     public SolarAnalyzer() {
         populateFields();
@@ -93,7 +121,9 @@ public class SolarAnalyzer implements MqttDataProvider {
                 }
                 checkMidnightReset();
                 trackFullCharge();
+                double previousAvailableSolar = currentAvailableSolar;
                 calculateAvailableSolarPower();
+                trackZeroReason(previousAvailableSolar);
                 publishState();
                 logPeriodicStatus();
             }
@@ -114,6 +144,13 @@ public class SolarAnalyzer implements MqttDataProvider {
         boolean chargerOk  = chargerAllowsEVCharging();
         boolean voltageOk  = getCurrentBatteryVoltage() >= voltageThreshold();
         if (!chargerOk || !voltageOk) {
+            if (!chargerOk) {
+                setState(State.GATED_CHARGER, String.format("charger status %d (%s)",
+                        getChargerStatus(), chargerStatusName(getChargerStatus())));
+            } else {
+                setState(State.GATED_VOLTAGE, String.format("%.2f V, needs %.2f V",
+                        getCurrentBatteryVoltage(), voltageThreshold()));
+            }
             if (!lastGateBlocked) {
                 lastGateBlocked = true;
                 if (!chargerOk) {
@@ -144,6 +181,8 @@ public class SolarAnalyzer implements MqttDataProvider {
         if (houseBatteryHitFullCharge && getCurrentBatteryStateOfCharge() < MIN_SOC_FOR_EV_CHARGING) {
             logger.info("Battery SOC dropped below minimum after reaching full charge - giving up for the day");
             givenUpForDay = true;
+            setState(State.GIVEN_UP_SOC, String.format("SOC %.0f%% below %.1f%% after full charge",
+                    getCurrentBatteryStateOfCharge(), MIN_SOC_FOR_EV_CHARGING));
             rampDown();
             return;
         }
@@ -154,6 +193,8 @@ public class SolarAnalyzer implements MqttDataProvider {
                 logger.info("Discharge backoff period elapsed - resuming");
                 inDischargeBackoff = false;
             } else {
+                setState(State.BACKOFF, String.format("battery was discharging, backoff %d of %d, %.0f s left",
+                        numBackoffs, MAX_NUM_BACKOFFS, DISCHARGE_BACKOFF_SECONDS - secondsSince(backoffStart)));
                 rampDown();
                 return;
             }
@@ -172,11 +213,13 @@ public class SolarAnalyzer implements MqttDataProvider {
             logger.info("Battery discharging - starting discharge delay");
             inDischargeDelay = true;
             dischargeDelayStart = Instant.now();
+            setState(State.DISCHARGE_DELAY, String.format("battery %.0f W", getCurrentBatteryPower()));
             return;
         }
 
         if (secondsSince(dischargeDelayStart) < DISCHARGE_DELAY_SECONDS) {
             // Still within the guard window; hold current output and wait
+            setState(State.DISCHARGE_DELAY, String.format("battery %.0f W", getCurrentBatteryPower()));
             return;
         }
 
@@ -185,6 +228,7 @@ public class SolarAnalyzer implements MqttDataProvider {
         // dischargeDelayStart) means subsequent ticks skip the guard window check and
         // keep ramping down every RAMP_DOWN_INTERVAL_SECONDS instead of restarting a
         // fresh 3-minute delay on each 500 W step.
+        setState(State.RAMPING_DOWN, String.format("battery still discharging (%.0f W)", getCurrentBatteryPower()));
         if (rampDown()) {
             logger.info(String.format("Battery still discharging - ramping down to %.0f W", currentAvailableSolar));
         }
@@ -210,6 +254,7 @@ public class SolarAnalyzer implements MqttDataProvider {
 
         if (currentAvailableSolar > target) {
             // We're above the computed target regardless of battery state — ramp down
+            setState(State.RAMPING_DOWN, String.format("above target of %.0f W", target));
             if (rampDown()) {
                 holdingAtEquilibrium = false;
                 logger.info(String.format("Ramping down to match target - %.0f W (target %.0f W)", currentAvailableSolar, target));
@@ -220,6 +265,11 @@ public class SolarAnalyzer implements MqttDataProvider {
             // Battery is slightly negative (but above BATTERY_DISCHARGE_LIMIT) — nudge down
             // one step and then wait the full stabilization window before stepping again,
             // giving the system time to recover before we ramp down further.
+            if (currentAvailableSolar > 0.0) {
+                setState(State.RAMPING_DOWN, String.format("battery slightly negative (%.0f W)", batteryPower));
+            } else {
+                setState(State.HOLDING, holdDetail(batteryPower, holdThreshold));
+            }
             if (rampDown()) {
                 holdingAtEquilibrium = false;
                 logger.info(String.format("Battery slightly negative (%.0f W) - ramping down to %.0f W", batteryPower, currentAvailableSolar));
@@ -230,11 +280,17 @@ public class SolarAnalyzer implements MqttDataProvider {
                 logger.info(String.format("Battery surplus restored (%.0f W) - resuming ramp up", batteryPower));
                 holdingAtEquilibrium = false;
             }
+            if (currentAvailableSolar < target) {
+                setState(State.RAMPING_UP, String.format("battery %.0f W, target %.0f W", batteryPower, target));
+            } else {
+                setState(State.AT_TARGET, String.format("target %.0f W", target));
+            }
             if (rampUp(target)) {
                 logger.info(String.format("Ramping up available solar to %.0f W (target %.0f W, battery %.0f W)", currentAvailableSolar, target, batteryPower));
             }
         } else {
             // Battery is barely positive — hold current value, we are at equilibrium
+            setState(State.HOLDING, holdDetail(batteryPower, holdThreshold));
             if (!holdingAtEquilibrium) {
                 logger.info(String.format("Holding at equilibrium: %.0f W (battery only %.0f W surplus)", currentAvailableSolar, batteryPower));
                 holdingAtEquilibrium = true;
@@ -284,11 +340,33 @@ public class SolarAnalyzer implements MqttDataProvider {
         if (numBackoffs >= MAX_NUM_BACKOFFS) {
             logger.info(String.format("Max backoffs (%d) reached - giving up for the day", MAX_NUM_BACKOFFS));
             givenUpForDay = true;
+            setState(State.GIVEN_UP_BACKOFFS, String.format("battery discharged %d times today", numBackoffs));
         } else {
             logger.info(String.format("Entering discharge backoff #%d of %d", numBackoffs, MAX_NUM_BACKOFFS));
             inDischargeBackoff = true;
             backoffStart = Instant.now();
+            setState(State.BACKOFF, String.format("battery was discharging, backoff %d of %d, %.0f s left",
+                    numBackoffs, MAX_NUM_BACKOFFS, DISCHARGE_BACKOFF_SECONDS));
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // State reporting
+    // -------------------------------------------------------------------------
+
+    private void setState(State newState, String detail) {
+        state       = newState;
+        stateDetail = detail;
+    }
+
+    private String holdDetail(double batteryPower, double holdThreshold) {
+        return String.format("battery %.0f W, needs %.0f W to ramp up", batteryPower, holdThreshold);
+    }
+
+    /** Remembers what took the output to 0, since the state can move on while it stays there. */
+    private void trackZeroReason(double previousAvailableSolar) {
+        if (previousAvailableSolar <= 0.0 || currentAvailableSolar > 0.0) return;
+        lastZeroReason = String.format("%s %s: %s", LocalDateTime.now().format(ZERO_REASON_TIME), state, stateDetail);
     }
 
     // -------------------------------------------------------------------------
@@ -301,6 +379,7 @@ public class SolarAnalyzer implements MqttDataProvider {
 
         logger.info("Midnight - resetting all solar analyzer state");
         currentAvailableSolar     = 0.0;
+        lastZeroReason            = NO_ZERO_REASON;
         inDischargeDelay          = false;
         inDischargeBackoff        = false;
         givenUpForDay             = false;
@@ -441,10 +520,19 @@ public class SolarAnalyzer implements MqttDataProvider {
         setField("numberOfBackoffs",             numBackoffs);
         setField("houseBatteryHitFullCharge",    houseBatteryHitFullCharge  ? 1.0 : 0.0);
         setField("givenUpForDay",                givenUpForDay              ? 1.0 : 0.0);
+        setField("targetSolar",                  computeTargetSolar());
+        setTextField("state",                    state.name());
+        setTextField("stateDetail",              stateDetail);
+        setTextField("lastZeroReason",           lastZeroReason);
     }
 
     private void setField(String name, double value) {
         MqttField f = fields.get(name);
+        if (f != null) f.setData(value);
+    }
+
+    private void setTextField(String name, String value) {
+        MqttTextField f = textFields.get(name);
         if (f != null) f.setData(value);
     }
 
@@ -456,10 +544,22 @@ public class SolarAnalyzer implements MqttDataProvider {
         addField("numberOfBackoffs",          "solarAnalyzer/numberOfBackoffs");
         addField("houseBatteryHitFullCharge", "solarAnalyzer/houseBatteryHitFullCharge");
         addField("givenUpForDay",             "solarAnalyzer/givenUpForDay");
+        addField("targetSolar",               "solarAnalyzer/targetSolar");
+
+        textFields = new HashMap<>();
+        addTextField("state",                 "solarAnalyzer/state",          state.name());
+        addTextField("stateDetail",           "solarAnalyzer/stateDetail",    stateDetail);
+        addTextField("lastZeroReason",        "solarAnalyzer/lastZeroReason", lastZeroReason);
     }
 
     private void addField(String name, String topic) {
         fields.put(name, new MqttField(name, topic, true));
+    }
+
+    private void addTextField(String name, String topic, String initialValue) {
+        MqttTextField f = new MqttTextField(name, topic, true);
+        f.setData(initialValue);
+        textFields.put(name, f);
     }
 
     private void pullPayloadsFromProvider(MqttDataProvider provider) {
@@ -477,6 +577,8 @@ public class SolarAnalyzer implements MqttDataProvider {
 
     @Override
     public MqttPayload[] getPayloads() {
-        return fields.values().toArray(new MqttField[0]);
+        List<MqttPayload> payloads = new ArrayList<>(fields.values());
+        payloads.addAll(textFields.values());
+        return payloads.toArray(new MqttPayload[0]);
     }
 }

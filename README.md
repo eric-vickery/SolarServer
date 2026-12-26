@@ -42,6 +42,10 @@ Topics are retained. Combox topics are defined per register in `Combox.json` (e.
 - `combox/…` – Combox registers
 - `dashbox/…` – circuit power (`main`, `evCharger`, `wellPump`, `dryer`, …) and `solarRoomTempF` / `solarRoomTempC`
 - `solarAnalyzer/availableSolarPower`, `inDischargeDelay`, `inDischargeBackoff`, `numberOfBackoffs`, `houseBatteryHitFullCharge`, `givenUpForDay`
+- `solarAnalyzer/targetSolar` – what would be offered if nothing held the output back
+- `solarAnalyzer/state` – one of `RAMPING_UP`, `RAMPING_DOWN`, `AT_TARGET`, `HOLDING`, `GATED_CHARGER`, `GATED_VOLTAGE`, `DISCHARGE_DELAY`, `BACKOFF`, `GIVEN_UP_SOC`, `GIVEN_UP_BACKOFFS`
+- `solarAnalyzer/stateDetail` – the reason for the state, with the numbers
+- `solarAnalyzer/lastZeroReason` – when and why the output last dropped to 0 (`none` after a restart or the daily reset)
 
 ## Configuration
 
