@@ -87,10 +87,12 @@ mvn package
 ```
 
 ```bash
-set -a; source SolarServer.env; set +a; java -jar target/SolarServer-1.0-SNAPSHOT.jar
+set -a; source SolarServer.env; set +a; java -jar target/SolarServer.jar
 ```
 
 Set `MQTT_CONSOLE_MODE=true` to try it without a broker.
+
+The version is set by `<version>` in `pom.xml` and is logged at startup.
 
 ## Docker
 
