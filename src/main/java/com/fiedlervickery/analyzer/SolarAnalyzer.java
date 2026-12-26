@@ -79,6 +79,11 @@ public class SolarAnalyzer implements MqttDataProvider {
     // How long a surplus must last before starting, or before raising again after equilibrium
     private static final double SURPLUS_CONFIRM_SECONDS     = 60.0;
 
+    // A full Combox poll takes several seconds. Hold the output once the data is older than the
+    // first limit, and stop offering anything once it is older than the second
+    private static final double COMBOX_STALE_SECONDS        = 20.0;
+    private static final double COMBOX_LOST_SECONDS         = 60.0;
+
     private static final DateTimeFormatter ZERO_REASON_TIME = DateTimeFormatter.ofPattern("MM/dd HH:mm");
     private static final String            NO_ZERO_REASON   = "none";
 
@@ -91,6 +96,7 @@ public class SolarAnalyzer implements MqttDataProvider {
         WAITING_FOR_EV,
         CONFIRMING_SURPLUS,
         RESTART_DELAY,
+        NO_COMBOX_DATA,
         GATED_CHARGER,
         GATED_VOLTAGE,
         DISCHARGE_DELAY,
@@ -127,6 +133,8 @@ public class SolarAnalyzer implements MqttDataProvider {
     private Instant   surplusSince        = Instant.MIN;
     private Instant   evDrawingSince      = Instant.MIN;
     private Instant   evCaughtUpSince     = Instant.MIN;
+
+    private double    comboxDataAge       = 0.0;
 
     // Previous state tracked for transition logging
     private boolean lastGateBlocked       = true;
@@ -170,6 +178,23 @@ public class SolarAnalyzer implements MqttDataProvider {
     private void calculateAvailableSolarPower() {
         if (givenUpForDay) {
             currentAvailableSolar = 0.0;
+            return;
+        }
+
+        if (comboxDataAge >= COMBOX_LOST_SECONDS) {
+            if (state != State.NO_COMBOX_DATA) {
+                logger.warning("No current Combox data - not offering any solar");
+            }
+            currentAvailableSolar = 0.0;
+            inDischargeDelay      = false;
+            surplusSince          = Instant.MIN;
+            setState(State.NO_COMBOX_DATA, String.format("no good Combox read for %.0f s or more", COMBOX_LOST_SECONDS));
+            return;
+        }
+        if (comboxDataAge >= COMBOX_STALE_SECONDS) {
+            // Don't keep stepping on readings that aren't changing
+            surplusSince = Instant.MIN;
+            setState(State.HOLDING, String.format("Combox data is %.0f s old", comboxDataAge));
             return;
         }
 
@@ -720,7 +745,10 @@ public class SolarAnalyzer implements MqttDataProvider {
         for (MqttPayload p : provider.getPayloads()) {
             map.put(p.getName(), p);
         }
-        if (provider instanceof ComboxDevice)  comboxFields  = map;
+        if (provider instanceof ComboxDevice combox) {
+            comboxFields  = map;
+            comboxDataAge = combox.secondsSinceLastGoodRead();
+        }
         if (provider instanceof BrultechDevice) dashboxFields = map;
     }
 
