@@ -25,7 +25,7 @@ The MQTT data it publishes is consumed by the mobile app in [eric-vickery/solar-
 
 The target is `MAX_SOLAR_WATTS (9200) − house load − battery charge allowance`, clamped to 0–7200 W (the EV charger maximum). The published value ramps toward it (up 250 W every 3 s, down 500 W every 2 s). Safeguards:
 
-- **Gate** – output drops to 0 unless the charger is in Bulk/Absorb/Float/Equalize and battery voltage is above a threshold.
+- **Gate** – output drops to 0 unless the charger is in Bulk/Absorb/Absorb Exit Pending/Float/Equalize and battery voltage is above a threshold.
 - **Equilibrium hold** – ramp-up stops once the battery surplus falls below a threshold (smaller in Float).
 - **Slight-negative nudge** – if the battery is mildly negative, step down once and wait 20 s before another step.
 - **Discharge delay** – sustained discharge beyond −175 W for 3 minutes triggers a ramp to 0.
@@ -50,6 +50,7 @@ All configuration is via environment variables, kept in `SolarServer.env`. That 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `COMBOX_ADDRESS` | required | Combox IP address |
+| `TZ` | `America/Denver` in `docker-compose.yml` | Time zone that sets when the midnight reset happens |
 | `COMBOX_PORT` | `502` | Modbus TCP port |
 | `DASHBOX_HOST` | required | Dashbox hostname |
 | `COMBOX_POLLING_FREQ` | `2000` | Combox poll interval (ms) |

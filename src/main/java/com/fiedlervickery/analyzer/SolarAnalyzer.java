@@ -18,11 +18,12 @@ import java.util.logging.Logger;
 public class SolarAnalyzer implements MqttDataProvider {
 
     // Charger status codes from Schneider Combox
-    private static final int CHARGER_NOT_CHARGING = 768;
-    private static final int CHARGER_BULK         = 769;
-    private static final int CHARGER_ABSORB       = 770;
-    private static final int CHARGER_EQUALIZE     = 772;
-    private static final int CHARGER_FLOAT        = 773;
+    private static final int CHARGER_NOT_CHARGING        = 768;
+    private static final int CHARGER_BULK                = 769;
+    private static final int CHARGER_ABSORB              = 770;
+    private static final int CHARGER_EQUALIZE            = 772;
+    private static final int CHARGER_FLOAT               = 773;
+    private static final int CHARGER_ABSORB_EXIT_PENDING = 786;
 
     private static final double MAX_SOLAR_WATTS             = 9200.0;
     private static final double MAX_EV_CHARGER_WATTS        = 7200.0;
@@ -345,12 +346,13 @@ public class SolarAnalyzer implements MqttDataProvider {
 
     private String chargerStatusName(int status) {
         switch (status) {
-            case CHARGER_BULK:         return "Bulk";
-            case CHARGER_ABSORB:       return "Absorb";
-            case CHARGER_FLOAT:        return "Float";
-            case CHARGER_EQUALIZE:     return "Equalize";
-            case CHARGER_NOT_CHARGING: return "Not Charging";
-            default:                   return "Unknown(" + status + ")";
+            case CHARGER_BULK:                return "Bulk";
+            case CHARGER_ABSORB:              return "Absorb";
+            case CHARGER_FLOAT:               return "Float";
+            case CHARGER_ABSORB_EXIT_PENDING: return "Absorb Exit Pending";
+            case CHARGER_EQUALIZE:            return "Equalize";
+            case CHARGER_NOT_CHARGING:        return "Not Charging";
+            default:                          return "Unknown(" + status + ")";
         }
     }
 
@@ -362,6 +364,7 @@ public class SolarAnalyzer implements MqttDataProvider {
         int status = getChargerStatus();
         return status == CHARGER_BULK
             || status == CHARGER_ABSORB
+            || status == CHARGER_ABSORB_EXIT_PENDING
             || status == CHARGER_FLOAT
             || status == CHARGER_EQUALIZE;
     }
