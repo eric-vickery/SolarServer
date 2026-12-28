@@ -30,7 +30,6 @@ public class SolarAnalyzer implements MqttDataProvider {
     private static final int CHARGER_FLOAT               = 773;
     private static final int CHARGER_ABSORB_EXIT_PENDING = 786;
 
-    private static final double MAX_SOLAR_WATTS             = 9200.0;
     private static final double MAX_EV_CHARGER_WATTS        = 7200.0;
     private static final double BATTERY_VOLTAGE_HIGH        = 57.2;
     private static final double BATTERY_VOLTAGE_LOW         = 52.0;
@@ -62,7 +61,7 @@ public class SolarAnalyzer implements MqttDataProvider {
     private static final double MIN_STEP_UP_FLOAT_WATTS     = 250.0;
     private static final double MAX_STEP_UP_WATTS           = 1000.0;
     private static final double MAX_STEP_DOWN_WATTS         = 1500.0;
-    // Fast ramp-down used when gated, backed off, above target or persistently discharging
+    // Fast ramp-down used when gated, backed off or persistently discharging
     private static final double RAMP_DOWN_WATTS             = 500.0;
     private static final double RAMP_DOWN_INTERVAL_SECONDS  = 2.0;
 
@@ -99,7 +98,7 @@ public class SolarAnalyzer implements MqttDataProvider {
     private enum State {
         RAMPING_UP,
         RAMPING_DOWN,
-        AT_TARGET,
+        AT_MAXIMUM,
         HOLDING,
         WAITING_FOR_SURPLUS,
         WAITING_FOR_EV,
@@ -333,21 +332,13 @@ public class SolarAnalyzer implements MqttDataProvider {
             inDischargeDelay = false;
         }
 
-        double target         = computeTargetSolar();
         double batteryPower   = getCurrentBatteryPower();
         double holdThreshold  = getChargerStatus() == CHARGER_FLOAT
                                     ? BATTERY_HOLD_THRESHOLD_FLOAT_WATTS
                                     : BATTERY_HOLD_THRESHOLD_WATTS;
 
         if (currentAvailableSolar <= 0.0) {
-            considerStarting(target, batteryPower, holdThreshold);
-        } else if (currentAvailableSolar > target) {
-            // We're above the computed target regardless of battery state — ramp down
-            setState(State.RAMPING_DOWN, String.format("above target of %.0f W", target));
-            if (rampDown()) {
-                holdingAtEquilibrium = false;
-                logger.info(String.format("Ramping down to match target - %.0f W (target %.0f W)", currentAvailableSolar, target));
-            }
+            considerStarting(batteryPower, holdThreshold);
         } else if (batteryPower < minBatteryPower()) {
             // Battery is not charging enough (but above BATTERY_DISCHARGE_LIMIT) — correct down
             surplusSince = Instant.MIN;
@@ -368,7 +359,7 @@ public class SolarAnalyzer implements MqttDataProvider {
                 logger.info(String.format("Battery surplus restored (%.0f W) - resuming ramp up", batteryPower));
                 holdingAtEquilibrium = false;
             }
-            raiseIfReady(target, batteryPower);
+            raiseIfReady(batteryPower);
         } else {
             // Battery is barely positive — hold current value, we are at equilibrium
             surplusSince       = Instant.MIN;
@@ -382,7 +373,7 @@ public class SolarAnalyzer implements MqttDataProvider {
     }
 
     /** Output is off: offer the minimum once there has been enough surplus for long enough. */
-    private void considerStarting(double target, double batteryPower, double holdThreshold) {
+    private void considerStarting(double batteryPower, double holdThreshold) {
         double offFor = secondsSince(lastTurnedOff);
         if (offFor < RESTART_DELAY_SECONDS) {
             surplusSince = Instant.MIN;
@@ -400,10 +391,9 @@ public class SolarAnalyzer implements MqttDataProvider {
             surplusSince = Instant.MIN;
             setState(State.WAITING_FOR_SURPLUS, String.format("off: battery %.2f V is below the %.2f V needed to start",
                     getCurrentBatteryVoltage(), BATTERY_VOLTAGE_HIGH));
-        } else if (target < MIN_OUTPUT_WATTS || batteryPower < needed) {
+        } else if (batteryPower < needed) {
             surplusSince = Instant.MIN;
-            setState(State.WAITING_FOR_SURPLUS, String.format("off: battery %.0f W (needs %.0f W), target %.0f W (needs %.0f W)",
-                    batteryPower, needed, target, MIN_OUTPUT_WATTS));
+            setState(State.WAITING_FOR_SURPLUS, String.format("off: battery %.0f W (needs %.0f W)", batteryPower, needed));
         } else if (!isSurplusConfirmed()) {
             setState(State.CONFIRMING_SURPLUS, String.format("battery %.0f W, starting if it lasts", batteryPower));
         } else {
@@ -457,20 +447,20 @@ public class SolarAnalyzer implements MqttDataProvider {
     }
 
     /** There is surplus: raise the output, but only once the EV has caught up with the last offer. */
-    private void raiseIfReady(double target, double batteryPower) {
-        if (currentAvailableSolar >= target) {
-            setState(State.AT_TARGET, String.format("target %.0f W", target));
+    private void raiseIfReady(double batteryPower) {
+        if (currentAvailableSolar >= MAX_EV_CHARGER_WATTS) {
+            setState(State.AT_MAXIMUM, String.format("EV charger maximum of %.0f W", MAX_EV_CHARGER_WATTS));
         } else if (evCaughtUpSince.equals(Instant.MIN) || secondsSince(evCaughtUpSince) < SETTLE_SECONDS) {
             surplusSince = Instant.MIN;
             setState(State.WAITING_FOR_EV, String.format("EV drawing %.0f W of %.0f W", getEVChargerPower(), currentAvailableSolar));
         } else if (reachedEquilibrium && !isSurplusConfirmed()) {
             setState(State.CONFIRMING_SURPLUS, String.format("battery %.0f W, raising if it lasts", batteryPower));
         } else {
-            setState(State.RAMPING_UP, String.format("battery %.0f W, target %.0f W", batteryPower, target));
+            setState(State.RAMPING_UP, String.format("battery %.0f W", batteryPower));
             if (isSettled()) {
-                stepUp(target, batteryPower);
+                stepUp(batteryPower);
                 surplusSince = Instant.MIN;
-                logger.info(String.format("Ramping up available solar to %.0f W (target %.0f W, battery %.0f W)", currentAvailableSolar, target, batteryPower));
+                logger.info(String.format("Ramping up available solar to %.0f W (battery %.0f W)", currentAvailableSolar, batteryPower));
             }
         }
     }
@@ -514,26 +504,6 @@ public class SolarAnalyzer implements MqttDataProvider {
         }
     }
 
-    /**
-     * Target available solar = MAX_SOLAR − houseLoad (excluding EV charger).
-     *
-     * Energy balance: pvPower = houseLoad(excl EV) + evPower + batteryPower
-     *   => houseLoad(excl EV) = pvPower − evPower − batteryPower
-     *   => target = MAX_SOLAR − (pvPower − evPower − batteryPower)
-     *
-     * If the result is more than the system can actually produce, the feedback
-     * loop (negative battery amps → ramp down) corrects it automatically.
-     */
-    private double computeTargetSolar() {
-        double houseLoad = getCurrentTotalPowerFromSolar()
-                - getEVChargerPower()
-                - getCurrentBatteryPower();
-        // Take out some or all of the power going to the battery so that if we are in bulk
-        // the battery will continue to charge at a decent rate
-        double target = MAX_SOLAR_WATTS - houseLoad - getCurrentBatteryPowerBasedOnChargerState();
-        return Math.max(0.0, Math.min(MAX_EV_CHARGER_WATTS, target));
-    }
-
     /** True once the last change in either direction has had time to take effect. */
     private boolean isSettled() {
         return secondsSince(lastRampStepUp) >= SETTLE_SECONDS
@@ -546,11 +516,11 @@ public class SolarAnalyzer implements MqttDataProvider {
         return full ? BATTERY_MIN_FULL_WATTS : BATTERY_MIN_WATTS;
     }
 
-    /** Steps toward {@code target} by about the battery's surplus over the setpoint. */
-    private void stepUp(double target, double batteryPower) {
+    /** Steps toward the EV charger maximum by about the battery's surplus over the setpoint. */
+    private void stepUp(double batteryPower) {
         double minStep = getChargerStatus() == CHARGER_FLOAT ? MIN_STEP_UP_FLOAT_WATTS : MIN_STEP_WATTS;
         double step    = Math.max(minStep, Math.min(MAX_STEP_UP_WATTS, batteryPower - BATTERY_SETPOINT_WATTS));
-        currentAvailableSolar = Math.min(target, Math.min(MAX_EV_CHARGER_WATTS, currentAvailableSolar + step));
+        currentAvailableSolar = Math.min(MAX_EV_CHARGER_WATTS, currentAvailableSolar + step);
         lastRampStepUp = Instant.now();
     }
 
@@ -655,14 +625,13 @@ public class SolarAnalyzer implements MqttDataProvider {
         if (secondsSince(lastPeriodicLog) < 60.0) return;
         lastPeriodicLog = Instant.now();
         logger.log(Level.INFO,
-            "Status: PV={0}W | Battery={1}V / {2}A / {3}% SOC | EV={4}W | Target={5}W | Available={6}W | Charger={7} | {8}",
+            "Status: PV={0}W | Battery={1}V / {2}A / {3}% SOC | EV={4}W | Available={5}W | Charger={6} | {7}",
             new Object[]{
                 String.format("%.0f", getCurrentTotalPowerFromSolar()),
                 String.format("%.1f", getCurrentBatteryVoltage()),
                 String.format("%.1f", getCurrentBatteryCurrent()),
                 String.format("%.1f", getCurrentBatteryStateOfCharge()),
                 String.format("%.0f", getEVChargerPower()),
-                String.format("%.0f", computeTargetSolar()),
                 String.format("%.0f", currentAvailableSolar),
                 chargerStatusName(getChargerStatus()),
                 givenUpForDay       ? "GIVEN_UP"
@@ -733,16 +702,6 @@ public class SolarAnalyzer implements MqttDataProvider {
         return getCurrentBatteryCurrent() * getCurrentBatteryVoltage();
     }
 
-    private double getCurrentBatteryPowerBasedOnChargerState() {
-        double currentBatteryPower = getCurrentBatteryPower();
-        int status = getChargerStatus();
-
-        if (status == CHARGER_BULK) {
-            return currentBatteryPower/2;
-        }
-        return currentBatteryPower;
-    }
-
     private double getCurrentBatteryStateOfCharge() {
         MqttPayload f = comboxFields.get("Battery Bank 1 SOC");
         return f != null ? f.getRawMessageAsDouble() : 0.0;
@@ -769,7 +728,6 @@ public class SolarAnalyzer implements MqttDataProvider {
         setField("numberOfBackoffs",             numBackoffs);
         setField("houseBatteryHitFullCharge",    houseBatteryHitFullCharge  ? 1.0 : 0.0);
         setField("givenUpForDay",                givenUpForDay              ? 1.0 : 0.0);
-        setField("targetSolar",                  computeTargetSolar());
         setTextField("state",                    state.name());
         setTextField("stateDetail",              stateDetail);
         setTextField("lastZeroReason",           lastZeroReason);
@@ -793,7 +751,6 @@ public class SolarAnalyzer implements MqttDataProvider {
         addField("numberOfBackoffs",          "solarAnalyzer/numberOfBackoffs");
         addField("houseBatteryHitFullCharge", "solarAnalyzer/houseBatteryHitFullCharge");
         addField("givenUpForDay",             "solarAnalyzer/givenUpForDay");
-        addField("targetSolar",               "solarAnalyzer/targetSolar");
 
         textFields = new HashMap<>();
         addTextField("state",                 "solarAnalyzer/state",          state.name());
