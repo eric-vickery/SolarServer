@@ -68,7 +68,7 @@ public class SolarAnalyzer implements MqttDataProvider {
     private static final double MIN_STEP_UP_FLOAT_WATTS     = 250.0;
     private static final double MAX_STEP_UP_WATTS           = 1000.0;
     private static final double MAX_STEP_DOWN_WATTS         = 1500.0;
-    // Fast ramp-down used when gated, backed off or persistently discharging
+    // Fast ramp-down used when blocked, given up or persistently discharging
     private static final double RAMP_DOWN_WATTS             = 500.0;
     private static final double RAMP_DOWN_INTERVAL_SECONDS  = 2.0;
 
@@ -171,7 +171,7 @@ public class SolarAnalyzer implements MqttDataProvider {
     private double    comboxDataAge       = 0.0;
 
     // Previous state tracked for transition logging
-    private boolean lastGateBlocked       = true;
+    private boolean lastBlocked           = true;
     private boolean holdingAtEquilibrium  = false;
 
     // Set once the output has found its ceiling; further raises then need a lasting surplus
@@ -241,7 +241,7 @@ public class SolarAnalyzer implements MqttDataProvider {
             return;
         }
 
-        // Gate: charger must be in an active charging state and battery voltage sufficient
+        // Block unless the charger is in an active charging state and the battery voltage is high enough
         boolean chargerOk  = chargerAllowsEVCharging();
         boolean voltageOk  = getCurrentBatteryVoltage() >= voltageThreshold();
         if (!chargerOk || !voltageOk) {
@@ -253,8 +253,8 @@ public class SolarAnalyzer implements MqttDataProvider {
                 setState(State.BLOCKED_BATTERY_VOLTAGE_LOW, String.format("battery %.2f V is below the %.2f V minimum",
                         getCurrentBatteryVoltage(), voltageThreshold()));
             }
-            if (!lastGateBlocked) {
-                lastGateBlocked = true;
+            if (!lastBlocked) {
+                lastBlocked = true;
                 if (!chargerOk) {
                     logger.info(String.format("Solar to EV blocked - charger is %s, not in a charging state", chargerStatusName(getChargerStatus())));
                 } else {
@@ -271,8 +271,8 @@ public class SolarAnalyzer implements MqttDataProvider {
             rampDown();
             return;
         }
-        if (lastGateBlocked) {
-            lastGateBlocked = false;
+        if (lastBlocked) {
+            lastBlocked = false;
             holdingAtEquilibrium = false;
             logger.info(String.format("Solar to EV no longer blocked - charger is %s, battery %.2f V",
                     chargerStatusName(getChargerStatus()), getCurrentBatteryVoltage()));
@@ -329,7 +329,7 @@ public class SolarAnalyzer implements MqttDataProvider {
     }
 
     private void handleCharging() {
-        // Amps are positive — if we were in a transient discharge event, cancel the delay
+        // Not discharging with the output on — if we were in a transient discharge event, cancel the delay
         if (inDischargeDelay) {
             logger.info("Battery amps recovered during discharge delay - cancelling delay");
             inDischargeDelay = false;
@@ -390,7 +390,7 @@ public class SolarAnalyzer implements MqttDataProvider {
         double needed = getChargerStatus() == CHARGER_BULK
                             ? MIN_OUTPUT_WATTS + BATTERY_SETPOINT_WATTS
                             : holdThreshold;
-        // The gate accepts a lower voltage while the EV is drawing, but don't start below the floor
+        // The block allows a lower voltage while the EV is drawing, but don't start below the floor
         if (isBelowVoltageFloor()) {
             surplusSince = Instant.MIN;
             setState(State.WAITING_FOR_SURPLUS, String.format("off: battery %.2f V is below the %.2f V needed to start",
@@ -680,7 +680,7 @@ public class SolarAnalyzer implements MqttDataProvider {
         lastRampStepUp            = Instant.MIN;
         lastRampStepDown          = Instant.MIN;
         lastPeriodicLog           = Instant.MIN;
-        lastGateBlocked           = true;
+        lastBlocked               = true;
         holdingAtEquilibrium      = false;
         reachedEquilibrium        = false;
         lastTurnedOff             = Instant.MIN;
@@ -731,7 +731,7 @@ public class SolarAnalyzer implements MqttDataProvider {
     }
 
     // -------------------------------------------------------------------------
-    // Gate conditions
+    // Blocking conditions
     // -------------------------------------------------------------------------
 
     private boolean chargerAllowsEVCharging() {
@@ -747,7 +747,7 @@ public class SolarAnalyzer implements MqttDataProvider {
         int status = getChargerStatus();
         // While the EV charger is already drawing power, accept a lower voltage
         // threshold so we don't cut it off unnecessarily.
-        if (getEVChargerPower() >= 500.0) {
+        if (getEVChargerPower() >= EV_DRAWING_WATTS) {
             return BATTERY_VOLTAGE_LOW;
         }
         if (status == CHARGER_FLOAT || status == CHARGER_NOT_CHARGING) {

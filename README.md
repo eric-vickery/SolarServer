@@ -29,7 +29,7 @@ The output is at most 7200 W (the EV charger maximum) and follows the battery: a
 - **Blocks** – output drops to 0 while the charger is not in Bulk/Absorb/Absorb Exit Pending/Float/Equalize (`BLOCKED_CHARGER_STATUS`) or the battery voltage is below the minimum (`BLOCKED_BATTERY_VOLTAGE_LOW`).
 - **Voltage floor** – in every charging state except Float, no start or raise below 57.2 V. If the voltage stays below it for 20 s, step down 500 W every 10 s to 2000 W; if it is still low 3 minutes after the dip began, turn off. After stepping down, no raise until the voltage has been back up for 90 s (`LIMITED_BY_BATTERY_VOLTAGE`).
 - **Finding the ceiling** – when a raise pulls the voltage under the floor, only about that much is taken back, and raises within 1000 W of that level are limited to 500 W, then 250 W. From the third failure the wait doubles each time, up to 10 minutes. This is forgotten after 20 minutes without a failure, or in Float.
-- **Minimum output** – the output is either 0 or at least 2000 W, because the OpenEVSE needs about 6 A to start. It starts at 2000 W after a surplus has lasted 30 s, and after turning off stays off for 5 minutes. Outside Bulk the surplus can't be measured, so starting is a probe.
+- **Minimum output** – the output is either 0 or at least 2000 W, because the OpenEVSE needs about 6 A to start. It starts at 2000 W after a surplus has lasted 30 s, and after turning off stays off for 5 minutes (longer after repeated failed tries, below). Outside Bulk the surplus can't be measured, so starting is a probe.
 - **Wait for the EV** – no raise until the EV has drawn within 750 W of the offer for 3 s.
 - **Slow to raise again** – once equilibrium has been found, each raise needs a surplus lasting 30 s. Lowering is not delayed.
 - **Short shortfalls** – at 2000 W the battery may run short for 60 s before the output turns off.
@@ -121,7 +121,7 @@ src/main/java/com/fiedlervickery/
 ├── SolarServer.java      entry point, timers, shutdown hook
 ├── combox/               Modbus client and register definitions
 ├── brultech/             Dashbox HTTP client
-├── analyzer/             SolarAnalyzer – available-solar logic
+├── analyzer/             SolarAnalyzer – available-solar logic, SunsetCalculator
 └── mqtt/                 publishers (broker / console), fields and payloads
 src/main/resources/Combox.json   register map and MQTT topics
 ```
