@@ -23,7 +23,7 @@ The MQTT data it publishes is consumed by the mobile app in [eric-vickery/solar-
 
 ### Analyzer behavior
 
-The output is at most 7200 W (the EV charger maximum) and follows the battery: after each change it waits 10 s to settle, then steps up (at most 1000 W) or down (at most 1500 W) by about the amount needed to leave the battery charging at 125 W. Blocks and backoffs ramp down 500 W every 2 s. Safeguards:
+The output is at most 7200 W (the EV charger maximum) and follows the battery: after each change it waits 10 s to settle, then steps up (at most 1000 W) or down (at most 1500 W) by about the amount needed to leave the battery charging at 125 W. Blocks and long discharges ramp down 500 W every 2 s. Safeguards:
 
 - **Combox read failures** – a poll is applied only if every register was read, so MQTT keeps the last good values and `combox/lastPublishedTime` shows their age. After 20 s without a good read the output is held, and after 60 s it drops to 0.
 - **Blocks** – output drops to 0 while the charger is not in Bulk/Absorb/Absorb Exit Pending/Float/Equalize (`BLOCKED_CHARGER_STATUS`) or the battery voltage is below the minimum (`BLOCKED_BATTERY_VOLTAGE_LOW`).
@@ -32,11 +32,12 @@ The output is at most 7200 W (the EV charger maximum) and follows the battery: a
 - **Minimum output** – the output is either 0 or at least 2000 W, because the OpenEVSE needs about 6 A to start. It starts at 2000 W after a surplus has lasted 30 s, and after turning off stays off for 5 minutes. Outside Bulk the surplus can't be measured, so starting is a probe.
 - **Wait for the EV** – no raise until the EV has drawn within 750 W of the offer for 3 s.
 - **Slow to raise again** – once equilibrium has been found, each raise needs a surplus lasting 30 s. Lowering is not delayed.
-- **EV minimum run** – the charger runs for at least 3 minutes once started, so discharge during that time with the output at 0 doesn't count as a backoff.
+- **Short shortfalls** – at 2000 W the battery may run short for 60 s before the output turns off.
 - **Equilibrium hold** – no change while the battery is charging between 50 W and 200 W (0–20 W in Float; the lower limit is 0 W when full).
 - **Low-battery correction** – below that band, step down and let it settle.
 - **Discharge delay** – discharge beyond −175 W is trimmed after 10 s; if it lasts 3 minutes, ramp to 0.
-- **Backoff** – after ramping to 0, hold for 10 minutes. After 3 backoffs the analyzer gives up for the day.
+- **Failed tries** – a run under 30 minutes that ends on low battery power or voltage is a failed try. After one, the next start waits 5 minutes; after more, 30 minutes; and either way the surplus must last 5 minutes. A run of 30 minutes or more clears the count.
+- **Giving up** – 3 failed tries in a row late in the day (from 2 hours before sunset) end it for the day, as do 8 starts in a day. Without `LATITUDE` and `LONGITUDE` it is never late, so only the start limit applies.
 - **Full-charge rule** – once the battery has reached full charge, a drop in SOC below 97.8% gives up for the day.
 - **Midnight reset** – all state is cleared at midnight.
 
@@ -48,8 +49,8 @@ Topics are retained. Combox topics are defined per register in `Combox.json` (e.
 
 - `combox/…` – Combox registers
 - `dashbox/…` – circuit power (`main`, `evCharger`, `wellPump`, `dryer`, …) and `solarRoomTempF` / `solarRoomTempC`
-- `solarAnalyzer/availableSolarPower`, `inDischargeDelay`, `inDischargeBackoff`, `numberOfBackoffs`, `houseBatteryHitFullCharge`, `givenUpForDay`
-- `solarAnalyzer/state` – one of `RAMPING_UP`, `RAMPING_DOWN`, `AT_MAXIMUM`, `HOLDING`, `WAITING_FOR_SURPLUS`, `WAITING_FOR_EV`, `LIMITED_BY_BATTERY_VOLTAGE`, `CONFIRMING_SURPLUS`, `RESTART_DELAY`, `STALE_COMBOX_DATA`, `NO_COMBOX_DATA`, `BLOCKED_CHARGER_STATUS`, `BLOCKED_BATTERY_VOLTAGE_LOW`, `DISCHARGE_DELAY`, `BACKOFF`, `GIVEN_UP_SOC`, `GIVEN_UP_BACKOFFS`
+- `solarAnalyzer/availableSolarPower`, `inDischargeDelay`, `waitingToRetry`, `failedTries` (in a row), `houseBatteryHitFullCharge`, `givenUpForDay`
+- `solarAnalyzer/state` – one of `RAMPING_UP`, `RAMPING_DOWN`, `AT_MAXIMUM`, `HOLDING`, `WAITING_FOR_SURPLUS`, `WAITING_FOR_EV`, `LIMITED_BY_BATTERY_VOLTAGE`, `CONFIRMING_SURPLUS`, `RESTART_DELAY`, `STALE_COMBOX_DATA`, `NO_COMBOX_DATA`, `BLOCKED_CHARGER_STATUS`, `BLOCKED_BATTERY_VOLTAGE_LOW`, `DISCHARGE_DELAY`, `GIVEN_UP_SOC`, `GIVEN_UP_RETRIES`, `GIVEN_UP_MAX_STARTS`
 - `solarAnalyzer/stateDetail` – the reason for the state, with the numbers
 - `solarAnalyzer/lastZeroReason` – when and why the output last dropped to 0 (`none` after a restart or the daily reset)
 
@@ -61,6 +62,7 @@ All configuration is via environment variables, kept in `SolarServer.env`. That 
 |----------|---------|-------------|
 | `COMBOX_ADDRESS` | required | Combox IP address |
 | `TZ` | `America/Denver` in `docker-compose.yml` | Time zone that sets when the midnight reset happens |
+| `LATITUDE` / `LONGITUDE` | – | Site location in decimal degrees, north and east positive (west is negative). Used to calculate sunset |
 | `COMBOX_PORT` | `502` | Modbus TCP port |
 | `DASHBOX_HOST` | required | Dashbox hostname |
 | `COMBOX_POLLING_FREQ` | `2000` | Combox poll interval (ms) |

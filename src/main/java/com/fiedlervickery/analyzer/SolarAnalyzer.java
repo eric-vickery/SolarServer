@@ -44,10 +44,17 @@ public class SolarAnalyzer implements MqttDataProvider {
 
     // How long to wait after first seeing negative amps before reacting (transient guard)
     private static final double DISCHARGE_DELAY_SECONDS     = 3 * 60.0;
-    // How long to hold at 0 W after each ramp-to-zero event
-    private static final double DISCHARGE_BACKOFF_SECONDS   = 10 * 60.0;
-    // After this many backoffs, give up for the rest of the day
-    private static final int    MAX_NUM_BACKOFFS             = 3;
+
+    // Spare the EV charger's contactor. A run that ends on the battery sooner than this is a failed try.
+    // One failure waits the normal restart delay, more wait longer, and late in the day they end it
+    private static final double SHORT_RUN_SECONDS           = 30 * 60.0;
+    private static final double FAILED_RETRY_WAIT_SECONDS   = 30 * 60.0;
+    private static final double RETRY_CONFIRM_SECONDS       = 5 * 60.0;
+    private static final int    MAX_FAILED_TRIES_WHEN_LATE  = 3;
+    private static final int    MAX_STARTS_PER_DAY          = 8;
+    private static final Duration LATE_BEFORE_SUNSET        = Duration.ofHours(2);
+    // How long the battery may run short at the minimum output before turning off
+    private static final double MIN_OUTPUT_SHORT_SECONDS    = 60.0;
 
     // Equilibrium control: after a change, wait for the EV and system to settle, then correct by
     // roughly the amount the battery is off, aiming to leave it slightly charging.
@@ -72,9 +79,6 @@ public class SolarAnalyzer implements MqttDataProvider {
     private static final double EV_CAUGHT_UP_MARGIN_WATTS   = 750.0;
     // and stays there this long
     private static final double EV_CAUGHT_UP_SECONDS        = 3.0;
-    // Once started it runs at least this long, even if offered nothing. The grace covers its delay in stopping
-    private static final double EV_MIN_RUN_SECONDS          = 3 * 60.0;
-    private static final double EV_STOP_GRACE_SECONDS       = 30.0;
     // After turning off, stay off this long so the charger isn't cycled
     private static final double RESTART_DELAY_SECONDS       = 5 * 60.0;
     // How long a surplus must last before starting, or before raising again after equilibrium
@@ -122,9 +126,9 @@ public class SolarAnalyzer implements MqttDataProvider {
         BLOCKED_CHARGER_STATUS,
         BLOCKED_BATTERY_VOLTAGE_LOW,
         DISCHARGE_DELAY,
-        BACKOFF,
         GIVEN_UP_SOC,
-        GIVEN_UP_BACKOFFS
+        GIVEN_UP_RETRIES,
+        GIVEN_UP_MAX_STARTS
     }
 
     private final Logger logger = Logger.getLogger("com.fiedlervickery.SolarServer.analyzer");
@@ -139,21 +143,21 @@ public class SolarAnalyzer implements MqttDataProvider {
 
     // State machine flags
     private boolean inDischargeDelay    = false;
-    private boolean inDischargeBackoff  = false;
     private boolean givenUpForDay       = false;
     private boolean houseBatteryHitFullCharge = false;
-    private int     numBackoffs         = 0;
+    private int     failedTries         = 0;
+    private int     startsToday         = 0;
 
     // Timing
     private Instant   dischargeDelayStart = Instant.MIN;
-    private Instant   backoffStart        = Instant.MIN;
+    private Instant   runStarted          = Instant.MIN;
+    private Instant   shortAtMinSince     = Instant.MIN;
     private Instant   lastRampStepUp      = Instant.MIN;
     private Instant   lastRampStepDown    = Instant.MIN;
     private Instant   lastPeriodicLog     = Instant.MIN;
     private LocalDate lastResetDate       = LocalDate.now();
     private Instant   lastTurnedOff       = Instant.MIN;
     private Instant   surplusSince        = Instant.MIN;
-    private Instant   evDrawingSince      = Instant.MIN;
     private Instant   evCaughtUpSince     = Instant.MIN;
     private Instant   belowFloorSince     = Instant.MIN;
     private Instant   lastVoltageLimited  = Instant.MIN;
@@ -178,6 +182,8 @@ public class SolarAnalyzer implements MqttDataProvider {
     private Map<String, MqttPayload>   comboxFields  = new HashMap<>();
     private Map<String, MqttPayload>   dashboxFields = new HashMap<>();
 
+    private final SunsetCalculator sunsetCalculator = SunsetCalculator.fromEnvironment();
+
     public SolarAnalyzer() {
         populateFields();
     }
@@ -192,6 +198,7 @@ public class SolarAnalyzer implements MqttDataProvider {
                 trackFullCharge();
                 trackEVCharger();
                 trackVoltageFloor();
+                trackBatteryShort();
                 double previousAvailableSolar = currentAvailableSolar;
                 calculateAvailableSolarPower();
                 applyMinimumOutput(previousAvailableSolar);
@@ -226,6 +233,11 @@ public class SolarAnalyzer implements MqttDataProvider {
             // Don't keep stepping on readings that aren't changing
             surplusSince = Instant.MIN;
             setState(State.STALE_COMBOX_DATA, String.format("Combox data is %.0f s old", comboxDataAge));
+            return;
+        }
+
+        if (currentAvailableSolar <= 0.0 && isOutOfTries()) {
+            givenUpForDay = true;
             return;
         }
 
@@ -277,21 +289,7 @@ public class SolarAnalyzer implements MqttDataProvider {
             return;
         }
 
-        // Check whether a previous backoff period has expired before evaluating amp state
-        if (inDischargeBackoff) {
-            if (secondsSince(backoffStart) >= DISCHARGE_BACKOFF_SECONDS) {
-                logger.info("Discharge backoff period elapsed - resuming");
-                inDischargeBackoff = false;
-            } else {
-                surplusSince = Instant.MIN;
-                setState(State.BACKOFF, String.format("battery was discharging, backoff %d of %d, %.0f s left",
-                        numBackoffs, MAX_NUM_BACKOFFS, DISCHARGE_BACKOFF_SECONDS - secondsSince(backoffStart)));
-                rampDown();
-                return;
-            }
-        }
-
-        if (getCurrentBatteryPower() < BATTERY_DISCHARGE_LIMIT) {
+        if (currentAvailableSolar > 0.0 && getCurrentBatteryPower() < BATTERY_DISCHARGE_LIMIT) {
             handleDischarging();
         } else {
             handleCharging();
@@ -311,19 +309,11 @@ public class SolarAnalyzer implements MqttDataProvider {
 
         if (secondsSince(dischargeDelayStart) < DISCHARGE_DELAY_SECONDS) {
             // Still within the guard window. Trim the output once the discharge has outlasted a
-            // short transient; the window only delays the full ramp to 0 and the backoff.
+            // short transient; the window only delays the full ramp to 0.
             setState(State.DISCHARGE_DELAY, String.format("battery %.0f W", getCurrentBatteryPower()));
             if (secondsSince(dischargeDelayStart) >= SETTLE_SECONDS && isSettled() && stepDown(getCurrentBatteryPower())) {
                 logger.info(String.format("Battery discharging - stepping down to %.0f W", currentAvailableSolar));
             }
-            return;
-        }
-
-        // The EV keeps drawing for its minimum run even when offered nothing. Don't count that
-        // against the backoffs; time the discharge afresh once it has stopped.
-        if (currentAvailableSolar <= 0.0 && isEVInMinimumRun()) {
-            dischargeDelayStart = Instant.now();
-            setState(State.DISCHARGE_DELAY, String.format("battery %.0f W, EV finishing its minimum run", getCurrentBatteryPower()));
             return;
         }
 
@@ -335,11 +325,6 @@ public class SolarAnalyzer implements MqttDataProvider {
         setState(State.RAMPING_DOWN, String.format("battery still discharging (%.0f W)", getCurrentBatteryPower()));
         if (rampDown()) {
             logger.info(String.format("Battery still discharging - ramping down to %.0f W", currentAvailableSolar));
-        }
-
-        if (currentAvailableSolar <= 0.0) {
-            inDischargeDelay = false;
-            enterBackoff();
         }
     }
 
@@ -393,9 +378,10 @@ public class SolarAnalyzer implements MqttDataProvider {
     /** Output is off: offer the minimum once there has been enough surplus for long enough. */
     private void considerStarting(double batteryPower, double holdThreshold) {
         double offFor = secondsSince(lastTurnedOff);
-        if (offFor < RESTART_DELAY_SECONDS) {
+        if (offFor < restartWaitSeconds()) {
             surplusSince = Instant.MIN;
-            setState(State.RESTART_DELAY, String.format("%.0f s left", RESTART_DELAY_SECONDS - offFor));
+            setState(State.RESTART_DELAY, String.format("%.0f s left, %d failed tries in a row",
+                    restartWaitSeconds() - offFor, failedTries));
             return;
         }
 
@@ -412,14 +398,17 @@ public class SolarAnalyzer implements MqttDataProvider {
         } else if (batteryPower < needed) {
             surplusSince = Instant.MIN;
             setState(State.WAITING_FOR_SURPLUS, String.format("off: battery %.0f W (needs %.0f W)", batteryPower, needed));
-        } else if (!isSurplusConfirmed()) {
+        } else if (!isSurplusConfirmed(failedTries > 0 ? RETRY_CONFIRM_SECONDS : SURPLUS_CONFIRM_SECONDS)) {
             setState(State.CONFIRMING_SURPLUS, String.format("battery %.0f W, starting if it lasts", batteryPower));
         } else {
             currentAvailableSolar = MIN_OUTPUT_WATTS;
             lastRampStepUp        = Instant.now();
             surplusSince          = Instant.MIN;
+            runStarted            = Instant.now();
+            startsToday++;
             setState(State.RAMPING_UP, String.format("starting at %.0f W", MIN_OUTPUT_WATTS));
-            logger.info(String.format("Starting available solar at %.0f W (battery %.0f W)", currentAvailableSolar, batteryPower));
+            logger.info(String.format("Starting available solar at %.0f W (battery %.0f W), start %d of %d today",
+                    currentAvailableSolar, batteryPower, startsToday, MAX_STARTS_PER_DAY));
         }
     }
 
@@ -507,7 +496,7 @@ public class SolarAnalyzer implements MqttDataProvider {
         } else if (evCaughtUpSince.equals(Instant.MIN) || secondsSince(evCaughtUpSince) < EV_CAUGHT_UP_SECONDS) {
             surplusSince = Instant.MIN;
             setState(State.WAITING_FOR_EV, String.format("EV drawing %.0f W of %.0f W", getEVChargerPower(), currentAvailableSolar));
-        } else if (reachedEquilibrium && !isSurplusConfirmed()) {
+        } else if (reachedEquilibrium && !isSurplusConfirmed(SURPLUS_CONFIRM_SECONDS)) {
             setState(State.CONFIRMING_SURPLUS, String.format("battery %.0f W, raising if it lasts", batteryPower));
         } else {
             setState(State.RAMPING_UP, String.format("battery %.0f W", batteryPower));
@@ -520,19 +509,13 @@ public class SolarAnalyzer implements MqttDataProvider {
     }
 
     /** Call only while the surplus is present; anything that interrupts it resets surplusSince. */
-    private boolean isSurplusConfirmed() {
+    private boolean isSurplusConfirmed(double seconds) {
         if (surplusSince.equals(Instant.MIN)) surplusSince = Instant.now();
-        return secondsSince(surplusSince) >= SURPLUS_CONFIRM_SECONDS;
+        return secondsSince(surplusSince) >= seconds;
     }
 
     private void trackEVCharger() {
         double evPower = getEVChargerPower();
-
-        if (evPower < EV_DRAWING_WATTS) {
-            evDrawingSince = Instant.MIN;
-        } else if (evDrawingSince.equals(Instant.MIN)) {
-            evDrawingSince = Instant.now();
-        }
 
         if (evPower < EV_DRAWING_WATTS || evPower < currentAvailableSolar - EV_CAUGHT_UP_MARGIN_WATTS) {
             evCaughtUpSince = Instant.MIN;
@@ -541,21 +524,58 @@ public class SolarAnalyzer implements MqttDataProvider {
         }
     }
 
-    private boolean isEVInMinimumRun() {
-        return !evDrawingSince.equals(Instant.MIN)
-            && secondsSince(evDrawingSince) < EV_MIN_RUN_SECONDS + EV_STOP_GRACE_SECONDS;
-    }
-
     /** Turns the output off if it has fallen below what the charger can use. */
     private void applyMinimumOutput(double previousAvailableSolar) {
         if (currentAvailableSolar > 0.0 && currentAvailableSolar < MIN_OUTPUT_WATTS) {
             logger.info(String.format("Available solar below %.0f W - turning off", MIN_OUTPUT_WATTS));
             currentAvailableSolar = 0.0;
         }
+        // A run that has lasted clears the earlier failures
+        if (previousAvailableSolar > 0.0 && secondsSince(runStarted) >= SHORT_RUN_SECONDS) {
+            failedTries = 0;
+        }
         if (previousAvailableSolar > 0.0 && currentAvailableSolar <= 0.0) {
             lastTurnedOff      = Instant.now();
             reachedEquilibrium = false;
+            inDischargeDelay   = false;
+            if (endedOnBattery() && secondsSince(runStarted) < SHORT_RUN_SECONDS) {
+                failedTries++;
+                logger.info(String.format("Turned off after a short run - %d failed tries in a row", failedTries));
+            }
         }
+    }
+
+    /** True if the state that turned the output off was a shortage of battery power or voltage. */
+    private boolean endedOnBattery() {
+        return state == State.DISCHARGE_DELAY
+            || state == State.RAMPING_DOWN
+            || state == State.LIMITED_BY_BATTERY_VOLTAGE
+            || state == State.BLOCKED_BATTERY_VOLTAGE_LOW;
+    }
+
+    private double restartWaitSeconds() {
+        return failedTries >= 2 ? FAILED_RETRY_WAIT_SECONDS : RESTART_DELAY_SECONDS;
+    }
+
+    private boolean isLateInDay() {
+        return sunsetCalculator.sunset(LocalDate.now())
+                .map(sunset -> Instant.now().isAfter(sunset.minus(LATE_BEFORE_SUNSET)))
+                .orElse(false);
+    }
+
+    /** Call only while off. Says so, and why, once there is to be no further start today. */
+    private boolean isOutOfTries() {
+        if (startsToday >= MAX_STARTS_PER_DAY) {
+            logger.info(String.format("%d starts today - giving up for the day", startsToday));
+            setState(State.GIVEN_UP_MAX_STARTS, String.format("started %d times today", startsToday));
+            return true;
+        }
+        if (failedTries >= MAX_FAILED_TRIES_WHEN_LATE && isLateInDay()) {
+            logger.info(String.format("%d failed tries late in the day - giving up for the day", failedTries));
+            setState(State.GIVEN_UP_RETRIES, String.format("%d failed tries in a row, late in the day", failedTries));
+            return true;
+        }
+        return false;
     }
 
     /** True once the last change in either direction has had time to take effect. */
@@ -578,11 +598,27 @@ public class SolarAnalyzer implements MqttDataProvider {
         lastRampStepUp = Instant.now();
     }
 
+    private void trackBatteryShort() {
+        boolean shortAtMin = currentAvailableSolar > 0.0 && currentAvailableSolar <= MIN_OUTPUT_WATTS
+                && getCurrentBatteryPower() < minBatteryPower();
+        if (!shortAtMin) {
+            shortAtMinSince = Instant.MIN;
+        } else if (shortAtMinSince.equals(Instant.MIN)) {
+            shortAtMinSince = Instant.now();
+        }
+    }
+
     /** Steps down by about the battery's shortfall from the setpoint. */
     private boolean stepDown(double batteryPower) {
         if (currentAvailableSolar <= 0.0) return false;
         double step = Math.max(MIN_STEP_WATTS, Math.min(MAX_STEP_DOWN_WATTS, BATTERY_SETPOINT_WATTS - batteryPower));
-        currentAvailableSolar = Math.max(0.0, stepDownBase() - step);
+        double next = Math.max(0.0, stepDownBase() - step);
+        // Don't go below the minimum, which turns the charger off, until the shortfall has lasted
+        if (next < MIN_OUTPUT_WATTS
+                && (shortAtMinSince.equals(Instant.MIN) || secondsSince(shortAtMinSince) < MIN_OUTPUT_SHORT_SECONDS)) {
+            next = MIN_OUTPUT_WATTS;
+        }
+        currentAvailableSolar = next;
         lastRampStepDown   = Instant.now();
         reachedEquilibrium = true;
         return true;
@@ -601,21 +637,6 @@ public class SolarAnalyzer implements MqttDataProvider {
         currentAvailableSolar = Math.max(0.0, currentAvailableSolar - RAMP_DOWN_WATTS);
         lastRampStepDown = Instant.now();
         return true;
-    }
-
-    private void enterBackoff() {
-        numBackoffs++;
-        if (numBackoffs >= MAX_NUM_BACKOFFS) {
-            logger.info(String.format("Max backoffs (%d) reached - giving up for the day", MAX_NUM_BACKOFFS));
-            givenUpForDay = true;
-            setState(State.GIVEN_UP_BACKOFFS, String.format("battery discharged %d times today", numBackoffs));
-        } else {
-            logger.info(String.format("Entering discharge backoff #%d of %d", numBackoffs, MAX_NUM_BACKOFFS));
-            inDischargeBackoff = true;
-            backoffStart = Instant.now();
-            setState(State.BACKOFF, String.format("battery was discharging, backoff %d of %d, %.0f s left",
-                    numBackoffs, MAX_NUM_BACKOFFS, DISCHARGE_BACKOFF_SECONDS));
-        }
     }
 
     // -------------------------------------------------------------------------
@@ -649,12 +670,13 @@ public class SolarAnalyzer implements MqttDataProvider {
         currentAvailableSolar     = 0.0;
         lastZeroReason            = NO_ZERO_REASON;
         inDischargeDelay          = false;
-        inDischargeBackoff        = false;
         givenUpForDay             = false;
         houseBatteryHitFullCharge = false;
-        numBackoffs               = 0;
+        failedTries               = 0;
+        startsToday               = 0;
+        runStarted                = Instant.MIN;
+        shortAtMinSince           = Instant.MIN;
         dischargeDelayStart       = Instant.MIN;
-        backoffStart              = Instant.MIN;
         lastRampStepUp            = Instant.MIN;
         lastRampStepDown          = Instant.MIN;
         lastPeriodicLog           = Instant.MIN;
@@ -690,7 +712,7 @@ public class SolarAnalyzer implements MqttDataProvider {
                 String.format("%.0f", currentAvailableSolar),
                 chargerStatusName(getChargerStatus()),
                 givenUpForDay       ? "GIVEN_UP"
-                    : inDischargeBackoff ? "BACKOFF_" + numBackoffs
+                    : isWaitingToRetry() ? "RETRY_WAIT_" + failedTries
                     : inDischargeDelay   ? "DISCHARGE_DELAY"
                     : "NORMAL"
             });
@@ -779,13 +801,17 @@ public class SolarAnalyzer implements MqttDataProvider {
     private void publishState() {
         setField("availableSolarPower",          currentAvailableSolar);
         setField("inDischargeDelay",             inDischargeDelay          ? 1.0 : 0.0);
-        setField("inDischargeBackoff",           inDischargeBackoff         ? 1.0 : 0.0);
-        setField("numberOfBackoffs",             numBackoffs);
+        setField("waitingToRetry",               isWaitingToRetry()         ? 1.0 : 0.0);
+        setField("failedTries",                  failedTries);
         setField("houseBatteryHitFullCharge",    houseBatteryHitFullCharge  ? 1.0 : 0.0);
         setField("givenUpForDay",                givenUpForDay              ? 1.0 : 0.0);
         setTextField("state",                    state.name());
         setTextField("stateDetail",              stateDetail);
         setTextField("lastZeroReason",           lastZeroReason);
+    }
+
+    private boolean isWaitingToRetry() {
+        return failedTries > 0 && currentAvailableSolar <= 0.0 && secondsSince(lastTurnedOff) < restartWaitSeconds();
     }
 
     private void setField(String name, double value) {
@@ -802,8 +828,8 @@ public class SolarAnalyzer implements MqttDataProvider {
         fields = new HashMap<>();
         addField("availableSolarPower",       "solarAnalyzer/availableSolarPower");
         addField("inDischargeDelay",          "solarAnalyzer/inDischargeDelay");
-        addField("inDischargeBackoff",        "solarAnalyzer/inDischargeBackoff");
-        addField("numberOfBackoffs",          "solarAnalyzer/numberOfBackoffs");
+        addField("waitingToRetry",            "solarAnalyzer/waitingToRetry");
+        addField("failedTries",               "solarAnalyzer/failedTries");
         addField("houseBatteryHitFullCharge", "solarAnalyzer/houseBatteryHitFullCharge");
         addField("givenUpForDay",             "solarAnalyzer/givenUpForDay");
 
