@@ -70,7 +70,7 @@ public class SolarAnalyzer implements MqttDataProvider {
     private static final double MIN_OUTPUT_WATTS            = 2000.0;
     private static final double EV_DRAWING_WATTS            = 500.0;
     // The EV has caught up once it draws within this much of what is offered
-    private static final double EV_CAUGHT_UP_MARGIN_WATTS   = 500.0;
+    private static final double EV_CAUGHT_UP_MARGIN_WATTS   = 750.0;
     // Once started it runs at least this long, even if offered nothing. The grace covers its delay in stopping
     private static final double EV_MIN_RUN_SECONDS          = 3 * 60.0;
     private static final double EV_STOP_GRACE_SECONDS       = 30.0;
@@ -78,6 +78,14 @@ public class SolarAnalyzer implements MqttDataProvider {
     private static final double RESTART_DELAY_SECONDS       = 5 * 60.0;
     // How long a surplus must last before starting, or before raising again after equilibrium
     private static final double SURPLUS_CONFIRM_SECONDS     = 60.0;
+
+    // Outside Float the EV must not pull the battery below BATTERY_VOLTAGE_HIGH. Ignore dips shorter
+    // than the delay, turn off only if still low at the minimum output, and after cutting back don't
+    // raise until the voltage has stayed up for the recovery time
+    private static final double VOLTAGE_LOW_DELAY_SECONDS   = 30.0;
+    private static final double VOLTAGE_LOW_OFF_SECONDS     = 3 * 60.0;
+    private static final double VOLTAGE_RECOVERY_SECONDS    = 3 * 60.0;
+    private static final double VOLTAGE_STEP_DOWN_WATTS     = 500.0;
 
     // A full Combox poll takes several seconds. Hold the output once the data is older than the
     // first limit, and stop offering anything once it is older than the second
@@ -93,12 +101,15 @@ public class SolarAnalyzer implements MqttDataProvider {
         RAMPING_DOWN,
         AT_TARGET,
         HOLDING,
+        WAITING_FOR_SURPLUS,
         WAITING_FOR_EV,
+        LIMITED_BY_BATTERY_VOLTAGE,
         CONFIRMING_SURPLUS,
         RESTART_DELAY,
+        STALE_COMBOX_DATA,
         NO_COMBOX_DATA,
-        GATED_CHARGER,
-        GATED_VOLTAGE,
+        BLOCKED_CHARGER_STATUS,
+        BLOCKED_BATTERY_VOLTAGE_LOW,
         DISCHARGE_DELAY,
         BACKOFF,
         GIVEN_UP_SOC,
@@ -111,7 +122,7 @@ public class SolarAnalyzer implements MqttDataProvider {
     private double currentAvailableSolar = 0.0;
 
     // Why the published output has its current value
-    private State  state          = State.HOLDING;
+    private State  state          = State.WAITING_FOR_SURPLUS;
     private String stateDetail    = "starting up";
     private String lastZeroReason = NO_ZERO_REASON;
 
@@ -133,6 +144,8 @@ public class SolarAnalyzer implements MqttDataProvider {
     private Instant   surplusSince        = Instant.MIN;
     private Instant   evDrawingSince      = Instant.MIN;
     private Instant   evCaughtUpSince     = Instant.MIN;
+    private Instant   belowFloorSince     = Instant.MIN;
+    private Instant   lastVoltageLimited  = Instant.MIN;
 
     private double    comboxDataAge       = 0.0;
 
@@ -161,6 +174,7 @@ public class SolarAnalyzer implements MqttDataProvider {
                 checkMidnightReset();
                 trackFullCharge();
                 trackEVCharger();
+                trackVoltageFloor();
                 double previousAvailableSolar = currentAvailableSolar;
                 calculateAvailableSolarPower();
                 applyMinimumOutput(previousAvailableSolar);
@@ -194,7 +208,7 @@ public class SolarAnalyzer implements MqttDataProvider {
         if (comboxDataAge >= COMBOX_STALE_SECONDS) {
             // Don't keep stepping on readings that aren't changing
             surplusSince = Instant.MIN;
-            setState(State.HOLDING, String.format("Combox data is %.0f s old", comboxDataAge));
+            setState(State.STALE_COMBOX_DATA, String.format("Combox data is %.0f s old", comboxDataAge));
             return;
         }
 
@@ -204,18 +218,18 @@ public class SolarAnalyzer implements MqttDataProvider {
         if (!chargerOk || !voltageOk) {
             surplusSince = Instant.MIN;
             if (!chargerOk) {
-                setState(State.GATED_CHARGER, String.format("charger status %d (%s)",
+                setState(State.BLOCKED_CHARGER_STATUS, String.format("charger is %2$s (%1$d), needs to be Bulk, Absorb, Float or Equalize",
                         getChargerStatus(), chargerStatusName(getChargerStatus())));
             } else {
-                setState(State.GATED_VOLTAGE, String.format("%.2f V, needs %.2f V",
+                setState(State.BLOCKED_BATTERY_VOLTAGE_LOW, String.format("battery %.2f V is below the %.2f V minimum",
                         getCurrentBatteryVoltage(), voltageThreshold()));
             }
             if (!lastGateBlocked) {
                 lastGateBlocked = true;
                 if (!chargerOk) {
-                    logger.info(String.format("EV charging gated off - charger state: %s", chargerStatusName(getChargerStatus())));
+                    logger.info(String.format("Solar to EV blocked - charger is %s, not in a charging state", chargerStatusName(getChargerStatus())));
                 } else {
-                    logger.info(String.format("EV charging gated off - battery voltage %.2fV below threshold %.2fV",
+                    logger.info(String.format("Solar to EV blocked - battery voltage %.2f V is below the %.2f V minimum",
                             getCurrentBatteryVoltage(), voltageThreshold()));
                 }
             }
@@ -231,7 +245,7 @@ public class SolarAnalyzer implements MqttDataProvider {
         if (lastGateBlocked) {
             lastGateBlocked = false;
             holdingAtEquilibrium = false;
-            logger.info(String.format("EV charging gate open - charger: %s, voltage: %.2fV",
+            logger.info(String.format("Solar to EV no longer blocked - charger is %s, battery %.2f V",
                     chargerStatusName(getChargerStatus()), getCurrentBatteryVoltage()));
         }
 
@@ -342,6 +356,12 @@ public class SolarAnalyzer implements MqttDataProvider {
                 holdingAtEquilibrium = false;
                 logger.info(String.format("Battery low (%.0f W) - stepping down to %.0f W", batteryPower, currentAvailableSolar));
             }
+        } else if (!belowFloorSince.equals(Instant.MIN)) {
+            limitForVoltage();
+        } else if (secondsSince(lastVoltageLimited) < VOLTAGE_RECOVERY_SECONDS) {
+            surplusSince = Instant.MIN;
+            setState(State.LIMITED_BY_BATTERY_VOLTAGE, String.format("battery voltage recovered, waiting %.0f s before raising",
+                    VOLTAGE_RECOVERY_SECONDS - secondsSince(lastVoltageLimited)));
         } else if (batteryPower >= holdThreshold) {
             // Battery is charging strongly — there is headroom to offer more to the EV
             if (holdingAtEquilibrium) {
@@ -375,9 +395,14 @@ public class SolarAnalyzer implements MqttDataProvider {
         double needed = getChargerStatus() == CHARGER_BULK
                             ? MIN_OUTPUT_WATTS + BATTERY_SETPOINT_WATTS
                             : holdThreshold;
-        if (target < MIN_OUTPUT_WATTS || batteryPower < needed) {
+        // The gate accepts a lower voltage while the EV is drawing, but don't start below the floor
+        if (isBelowVoltageFloor()) {
             surplusSince = Instant.MIN;
-            setState(State.HOLDING, String.format("off: battery %.0f W (needs %.0f W), target %.0f W (needs %.0f W)",
+            setState(State.WAITING_FOR_SURPLUS, String.format("off: battery %.2f V is below the %.2f V needed to start",
+                    getCurrentBatteryVoltage(), BATTERY_VOLTAGE_HIGH));
+        } else if (target < MIN_OUTPUT_WATTS || batteryPower < needed) {
+            surplusSince = Instant.MIN;
+            setState(State.WAITING_FOR_SURPLUS, String.format("off: battery %.0f W (needs %.0f W), target %.0f W (needs %.0f W)",
                     batteryPower, needed, target, MIN_OUTPUT_WATTS));
         } else if (!isSurplusConfirmed()) {
             setState(State.CONFIRMING_SURPLUS, String.format("battery %.0f W, starting if it lasts", batteryPower));
@@ -387,6 +412,47 @@ public class SolarAnalyzer implements MqttDataProvider {
             surplusSince          = Instant.MIN;
             setState(State.RAMPING_UP, String.format("starting at %.0f W", MIN_OUTPUT_WATTS));
             logger.info(String.format("Starting available solar at %.0f W (battery %.0f W)", currentAvailableSolar, batteryPower));
+        }
+    }
+
+    /** The voltage is under the floor: hold through short dips, then cut back toward the minimum and off. */
+    private void limitForVoltage() {
+        surplusSince = Instant.MIN;
+        setState(State.LIMITED_BY_BATTERY_VOLTAGE, String.format("battery %.2f V is below %.2f V, not raising",
+                getCurrentBatteryVoltage(), BATTERY_VOLTAGE_HIGH));
+        double lowFor = secondsSince(belowFloorSince);
+        if (lowFor < VOLTAGE_LOW_DELAY_SECONDS) return;
+
+        lastVoltageLimited = Instant.now();
+        reachedEquilibrium = true;
+        if (!isSettled()) return;
+
+        if (currentAvailableSolar > MIN_OUTPUT_WATTS) {
+            currentAvailableSolar = Math.max(MIN_OUTPUT_WATTS, stepDownBase() - VOLTAGE_STEP_DOWN_WATTS);
+        } else if (lowFor >= VOLTAGE_LOW_OFF_SECONDS) {
+            currentAvailableSolar = 0.0;
+        } else {
+            return;
+        }
+        lastRampStepDown     = Instant.now();
+        holdingAtEquilibrium = false;
+        logger.info(String.format("Battery voltage %.2f V is below %.2f V - reducing available solar to %.0f W",
+                getCurrentBatteryVoltage(), BATTERY_VOLTAGE_HIGH, currentAvailableSolar));
+    }
+
+    private boolean isBelowVoltageFloor() {
+        return getChargerStatus() != CHARGER_FLOAT && getCurrentBatteryVoltage() < BATTERY_VOLTAGE_HIGH;
+    }
+
+    private void trackVoltageFloor() {
+        // The floor doesn't apply in Float, so don't carry a recovery wait into it
+        if (getChargerStatus() == CHARGER_FLOAT) {
+            lastVoltageLimited = Instant.MIN;
+        }
+        if (currentAvailableSolar <= 0.0 || !isBelowVoltageFloor()) {
+            belowFloorSince = Instant.MIN;
+        } else if (belowFloorSince.equals(Instant.MIN)) {
+            belowFloorSince = Instant.now();
         }
     }
 
@@ -491,14 +557,17 @@ public class SolarAnalyzer implements MqttDataProvider {
     /** Steps down by about the battery's shortfall from the setpoint. */
     private boolean stepDown(double batteryPower) {
         if (currentAvailableSolar <= 0.0) return false;
-        // If the EV is drawing less than offered, cut from what it draws or the step has no effect
-        double evPower = getEVChargerPower();
-        double base    = evPower >= MIN_OUTPUT_WATTS - EV_CAUGHT_UP_MARGIN_WATTS ? Math.min(currentAvailableSolar, evPower) : currentAvailableSolar;
-        double step    = Math.max(MIN_STEP_WATTS, Math.min(MAX_STEP_DOWN_WATTS, BATTERY_SETPOINT_WATTS - batteryPower));
-        currentAvailableSolar = Math.max(0.0, base - step);
+        double step = Math.max(MIN_STEP_WATTS, Math.min(MAX_STEP_DOWN_WATTS, BATTERY_SETPOINT_WATTS - batteryPower));
+        currentAvailableSolar = Math.max(0.0, stepDownBase() - step);
         lastRampStepDown   = Instant.now();
         reachedEquilibrium = true;
         return true;
+    }
+
+    /** If the EV is drawing less than offered, cut from what it draws or the step has no effect. */
+    private double stepDownBase() {
+        double evPower = getEVChargerPower();
+        return evPower >= MIN_OUTPUT_WATTS - EV_CAUGHT_UP_MARGIN_WATTS ? Math.min(currentAvailableSolar, evPower) : currentAvailableSolar;
     }
 
     /** Steps down by RAMP_DOWN_WATTS toward 0, rate-limited to RAMP_DOWN_INTERVAL_SECONDS. */
@@ -570,6 +639,8 @@ public class SolarAnalyzer implements MqttDataProvider {
         reachedEquilibrium        = false;
         lastTurnedOff             = Instant.MIN;
         surplusSince              = Instant.MIN;
+        belowFloorSince           = Instant.MIN;
+        lastVoltageLimited        = Instant.MIN;
         lastResetDate             = today;
     }
 
