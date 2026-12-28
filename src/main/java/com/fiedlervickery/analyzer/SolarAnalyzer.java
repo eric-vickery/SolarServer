@@ -70,21 +70,33 @@ public class SolarAnalyzer implements MqttDataProvider {
     private static final double EV_DRAWING_WATTS            = 500.0;
     // The EV has caught up once it draws within this much of what is offered
     private static final double EV_CAUGHT_UP_MARGIN_WATTS   = 750.0;
+    // and stays there this long
+    private static final double EV_CAUGHT_UP_SECONDS        = 3.0;
     // Once started it runs at least this long, even if offered nothing. The grace covers its delay in stopping
     private static final double EV_MIN_RUN_SECONDS          = 3 * 60.0;
     private static final double EV_STOP_GRACE_SECONDS       = 30.0;
     // After turning off, stay off this long so the charger isn't cycled
     private static final double RESTART_DELAY_SECONDS       = 5 * 60.0;
     // How long a surplus must last before starting, or before raising again after equilibrium
-    private static final double SURPLUS_CONFIRM_SECONDS     = 60.0;
+    private static final double SURPLUS_CONFIRM_SECONDS     = 30.0;
 
     // Outside Float the EV must not pull the battery below BATTERY_VOLTAGE_HIGH. Ignore dips shorter
     // than the delay, turn off only if still low at the minimum output, and after cutting back don't
     // raise until the voltage has stayed up for the recovery time
-    private static final double VOLTAGE_LOW_DELAY_SECONDS   = 30.0;
+    private static final double VOLTAGE_LOW_DELAY_SECONDS   = 20.0;
     private static final double VOLTAGE_LOW_OFF_SECONDS     = 3 * 60.0;
-    private static final double VOLTAGE_RECOVERY_SECONDS    = 3 * 60.0;
+    private static final double VOLTAGE_RECOVERY_SECONDS    = 90.0;
     private static final double VOLTAGE_STEP_DOWN_WATTS     = 500.0;
+
+    // A raise that pulls the voltage under the floor has found the ceiling. Near that level use
+    // smaller steps, and once the smallest has failed too, wait longer before each further try.
+    // The smallest step is about 1 A at the EV, the finest change the charger can make
+    private static final double FIRST_RETRY_STEP_WATTS      = 500.0;
+    private static final double SMALL_RETRY_STEP_WATTS      = 250.0;
+    private static final double NEAR_CEILING_WATTS          = 1000.0;
+    private static final double RAISE_BLAME_SECONDS         = 2 * 60.0;
+    private static final double MAX_RECOVERY_SECONDS        = 10 * 60.0;
+    private static final double FORGET_CEILING_SECONDS      = 20 * 60.0;
 
     // A full Combox poll takes several seconds. Hold the output once the data is older than the
     // first limit, and stop offering anything once it is older than the second
@@ -145,6 +157,12 @@ public class SolarAnalyzer implements MqttDataProvider {
     private Instant   evCaughtUpSince     = Instant.MIN;
     private Instant   belowFloorSince     = Instant.MIN;
     private Instant   lastVoltageLimited  = Instant.MIN;
+
+    // Raises that dragged the voltage under the floor, and the offer that last did so
+    private int       raiseFailures       = 0;
+    private double    failedOffer         = 0.0;
+    private Instant   lastRaiseFailure    = Instant.MIN;
+    private Instant   lastBlamedRaise     = Instant.MIN;
 
     private double    comboxDataAge       = 0.0;
 
@@ -349,10 +367,10 @@ public class SolarAnalyzer implements MqttDataProvider {
             }
         } else if (!belowFloorSince.equals(Instant.MIN)) {
             limitForVoltage();
-        } else if (secondsSince(lastVoltageLimited) < VOLTAGE_RECOVERY_SECONDS) {
+        } else if (secondsSince(lastVoltageLimited) < voltageRecoverySeconds()) {
             surplusSince = Instant.MIN;
             setState(State.LIMITED_BY_BATTERY_VOLTAGE, String.format("battery voltage recovered, waiting %.0f s before raising",
-                    VOLTAGE_RECOVERY_SECONDS - secondsSince(lastVoltageLimited)));
+                    voltageRecoverySeconds() - secondsSince(lastVoltageLimited)));
         } else if (batteryPower >= holdThreshold) {
             // Battery is charging strongly — there is headroom to offer more to the EV
             if (holdingAtEquilibrium) {
@@ -417,8 +435,11 @@ public class SolarAnalyzer implements MqttDataProvider {
         reachedEquilibrium = true;
         if (!isSettled()) return;
 
+        // If a raise caused this, take back only about that much. Any further cut is full size
+        double cut = blameRecentRaise() ? retryStep() : VOLTAGE_STEP_DOWN_WATTS;
+
         if (currentAvailableSolar > MIN_OUTPUT_WATTS) {
-            currentAvailableSolar = Math.max(MIN_OUTPUT_WATTS, stepDownBase() - VOLTAGE_STEP_DOWN_WATTS);
+            currentAvailableSolar = Math.max(MIN_OUTPUT_WATTS, stepDownBase() - cut);
         } else if (lowFor >= VOLTAGE_LOW_OFF_SECONDS) {
             currentAvailableSolar = 0.0;
         } else {
@@ -430,6 +451,34 @@ public class SolarAnalyzer implements MqttDataProvider {
                 getCurrentBatteryVoltage(), BATTERY_VOLTAGE_HIGH, currentAvailableSolar));
     }
 
+    /** Counts a raise against the ceiling, once, if the voltage fell soon after it. */
+    private boolean blameRecentRaise() {
+        if (lastRampStepUp.equals(lastBlamedRaise) || secondsSince(lastRampStepUp) >= RAISE_BLAME_SECONDS) {
+            return false;
+        }
+        lastBlamedRaise  = lastRampStepUp;
+        lastRaiseFailure = Instant.now();
+        failedOffer      = currentAvailableSolar;
+        raiseFailures++;
+        return true;
+    }
+
+    private double retryStep() {
+        return raiseFailures <= 1 ? FIRST_RETRY_STEP_WATTS : SMALL_RETRY_STEP_WATTS;
+    }
+
+    /** Largest raise to try: full size unless close to an offer that recently failed. */
+    private double maxStepUp() {
+        boolean nearCeiling = raiseFailures > 0 && currentAvailableSolar >= failedOffer - NEAR_CEILING_WATTS;
+        return nearCeiling ? retryStep() : MAX_STEP_UP_WATTS;
+    }
+
+    /** Doubles with each failure after the second. */
+    private double voltageRecoverySeconds() {
+        double wait = VOLTAGE_RECOVERY_SECONDS * Math.pow(2, Math.max(0, raiseFailures - 2));
+        return Math.min(MAX_RECOVERY_SECONDS, wait);
+    }
+
     private boolean isBelowVoltageFloor() {
         return getChargerStatus() != CHARGER_FLOAT && getCurrentBatteryVoltage() < BATTERY_VOLTAGE_HIGH;
     }
@@ -438,6 +487,11 @@ public class SolarAnalyzer implements MqttDataProvider {
         // The floor doesn't apply in Float, so don't carry a recovery wait into it
         if (getChargerStatus() == CHARGER_FLOAT) {
             lastVoltageLimited = Instant.MIN;
+            raiseFailures      = 0;
+        }
+        // Sun and load change, so an old ceiling says nothing about now
+        if (raiseFailures > 0 && secondsSince(lastRaiseFailure) >= FORGET_CEILING_SECONDS) {
+            raiseFailures = 0;
         }
         if (currentAvailableSolar <= 0.0 || !isBelowVoltageFloor()) {
             belowFloorSince = Instant.MIN;
@@ -450,7 +504,7 @@ public class SolarAnalyzer implements MqttDataProvider {
     private void raiseIfReady(double batteryPower) {
         if (currentAvailableSolar >= MAX_EV_CHARGER_WATTS) {
             setState(State.AT_MAXIMUM, String.format("EV charger maximum of %.0f W", MAX_EV_CHARGER_WATTS));
-        } else if (evCaughtUpSince.equals(Instant.MIN) || secondsSince(evCaughtUpSince) < SETTLE_SECONDS) {
+        } else if (evCaughtUpSince.equals(Instant.MIN) || secondsSince(evCaughtUpSince) < EV_CAUGHT_UP_SECONDS) {
             surplusSince = Instant.MIN;
             setState(State.WAITING_FOR_EV, String.format("EV drawing %.0f W of %.0f W", getEVChargerPower(), currentAvailableSolar));
         } else if (reachedEquilibrium && !isSurplusConfirmed()) {
@@ -519,7 +573,7 @@ public class SolarAnalyzer implements MqttDataProvider {
     /** Steps toward the EV charger maximum by about the battery's surplus over the setpoint. */
     private void stepUp(double batteryPower) {
         double minStep = getChargerStatus() == CHARGER_FLOAT ? MIN_STEP_UP_FLOAT_WATTS : MIN_STEP_WATTS;
-        double step    = Math.max(minStep, Math.min(MAX_STEP_UP_WATTS, batteryPower - BATTERY_SETPOINT_WATTS));
+        double step    = Math.max(minStep, Math.min(maxStepUp(), batteryPower - BATTERY_SETPOINT_WATTS));
         currentAvailableSolar = Math.min(MAX_EV_CHARGER_WATTS, currentAvailableSolar + step);
         lastRampStepUp = Instant.now();
     }
@@ -611,6 +665,7 @@ public class SolarAnalyzer implements MqttDataProvider {
         surplusSince              = Instant.MIN;
         belowFloorSince           = Instant.MIN;
         lastVoltageLimited        = Instant.MIN;
+        raiseFailures             = 0;
         lastResetDate             = today;
     }
 

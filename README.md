@@ -27,10 +27,11 @@ The output is at most 7200 W (the EV charger maximum) and follows the battery: a
 
 - **Combox read failures** – a poll is applied only if every register was read, so MQTT keeps the last good values and `combox/lastPublishedTime` shows their age. After 20 s without a good read the output is held, and after 60 s it drops to 0.
 - **Blocks** – output drops to 0 while the charger is not in Bulk/Absorb/Absorb Exit Pending/Float/Equalize (`BLOCKED_CHARGER_STATUS`) or the battery voltage is below the minimum (`BLOCKED_BATTERY_VOLTAGE_LOW`).
-- **Voltage floor** – in every charging state except Float, no start or raise below 57.2 V. If the voltage stays below it for 30 s, step down 500 W every 10 s to 2000 W; if it is still low 3 minutes after the dip began, turn off. After stepping down, no raise until the voltage has been back up for 3 minutes (`LIMITED_BY_BATTERY_VOLTAGE`).
-- **Minimum output** – the output is either 0 or at least 2000 W, because the OpenEVSE needs about 6 A to start. It starts at 2000 W after a surplus has lasted 60 s, and after turning off stays off for 5 minutes. Outside Bulk the surplus can't be measured, so starting is a probe.
-- **Wait for the EV** – no raise until the EV has drawn within 750 W of the offer for 10 s.
-- **Slow to raise again** – once equilibrium has been found, each raise needs a surplus lasting 60 s. Lowering is not delayed.
+- **Voltage floor** – in every charging state except Float, no start or raise below 57.2 V. If the voltage stays below it for 20 s, step down 500 W every 10 s to 2000 W; if it is still low 3 minutes after the dip began, turn off. After stepping down, no raise until the voltage has been back up for 90 s (`LIMITED_BY_BATTERY_VOLTAGE`).
+- **Finding the ceiling** – when a raise pulls the voltage under the floor, only about that much is taken back, and raises within 1000 W of that level are limited to 500 W, then 250 W. From the third failure the wait doubles each time, up to 10 minutes. This is forgotten after 20 minutes without a failure, or in Float.
+- **Minimum output** – the output is either 0 or at least 2000 W, because the OpenEVSE needs about 6 A to start. It starts at 2000 W after a surplus has lasted 30 s, and after turning off stays off for 5 minutes. Outside Bulk the surplus can't be measured, so starting is a probe.
+- **Wait for the EV** – no raise until the EV has drawn within 750 W of the offer for 3 s.
+- **Slow to raise again** – once equilibrium has been found, each raise needs a surplus lasting 30 s. Lowering is not delayed.
 - **EV minimum run** – the charger runs for at least 3 minutes once started, so discharge during that time with the output at 0 doesn't count as a backoff.
 - **Equilibrium hold** – no change while the battery is charging between 50 W and 200 W (0–20 W in Float; the lower limit is 0 W when full).
 - **Low-battery correction** – below that band, step down and let it settle.
